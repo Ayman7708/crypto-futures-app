@@ -1,793 +1,343 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
 import 'package:flutter/material.dart';
-import 'package:wakelock_plus/wakelock_plus.dart';
-import 'api_candles.dart';
-import 'engine.dart';
-import 'indicators.dart';
-import 'risk.dart';
-import 'services.dart';
-import 'backtest.dart';
+import 'package:flutter/services.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
 
-void main() {
-  WidgetsFlutterBinding.ensureInitialized();
-  NotificationService.init().catchError((e) => debugPrint('Notif: $e'));
-  runApp(const CryptoBotApp());
-}
+void main() => runApp(const AymanCryptoProApp());
 
-const List<String> WATCH_SYMBOLS = [
-  'BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'XRPUSDT',
-  'DOGEUSDT', 'ADAUSDT', 'AVAXUSDT', 'LINKUSDT', 'DOTUSDT',
-];
+class AymanCryptoProApp extends StatelessWidget {
+  const AymanCryptoProApp({super.key});
 
-const int LOOP_SECONDS = 60;
-
-class CryptoBotApp extends StatelessWidget {
-  const CryptoBotApp({super.key});
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      title: 'Ayman Crypto Pro',
       debugShowCheckedModeBanner: false,
-      title: 'Swing Trend Bot',
       theme: ThemeData.dark().copyWith(
-        scaffoldBackgroundColor: const Color(0xFF0A0E17),
-        primaryColor: const Color(0xFF4ADE80),
-        appBarTheme: const AppBarTheme(backgroundColor: Color(0xFF131A26), elevation: 0),
-        colorScheme: const ColorScheme.dark(
-          primary: Color(0xFF4ADE80),
-          secondary: Color(0xFF60A5FA),
-        ),
+        scaffoldBackgroundColor: const Color(0xFF0B0E11),
+        cardColor: const Color(0xFF1A1F26),
+        primaryColor: const Color(0xFFFCD535),
       ),
-      builder: (context, child) => Directionality(
-        textDirection: TextDirection.rtl,
-        child: child!,
-      ),
-      home: const HomeScreen(),
+      home: const Directionality(textDirection: TextDirection.rtl, child: ProHome()),
     );
   }
 }
 
-class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
-  @override
-  State<HomeScreen> createState() => _HomeScreenState();
+enum Exchange { binance, bybit, okx }
+
+extension ExchangeLabel on Exchange {
+  String get title => switch (this) {
+        Exchange.binance => 'Binance',
+        Exchange.bybit => 'Bybit',
+        Exchange.okx => 'OKX',
+      };
 }
 
-class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateMixin, WidgetsBindingObserver {
-  late TabController _tabs;
+class CoinItem {
+  final String symbol, name;
+  double price, change24h, volume24h, upProb, score;
+  String side;
+  CoinItem(this.symbol, this.name, this.price, this.change24h, this.volume24h, this.upProb, this.side, this.score);
+  bool get isExcluded => const {'USDTUSDT', 'USDCUSDT', 'FDUSDUSDT', 'UUSDT'}.contains(symbol) || change24h.abs() < 0.25;
+}
 
-  double _balance = 1000.0;
-  double _initialCapital = 1000.0;
-  final int _leverage = 3;
-  bool _running = false;
-  bool _loaded = false;
-  String _dailyStatus = '';
+class OpenPos {
+  final String id, symbol, name, side, tf;
+  final Exchange exchange;
+  final double entry, lev, margin, slRoi;
+  double targetRoi, peakRoi;
+  bool extended;
+  OpenPos(this.id, this.exchange, this.symbol, this.name, this.side, this.tf, this.entry, this.lev, this.margin,
+      {this.slRoi = -50.0, this.targetRoi = 200.0, this.peakRoi = 0.0, this.extended = false});
 
-  final Map<String, Position> _positions = {};
-  final List<TradeRecord> _trades = [];
-  final Map<String, Signal> _signals = {};
-  final Map<String, List<double>> _closes1h = {};
-  final Map<String, List<double>> _highs1h = {};
-  final Map<String, List<double>> _lows1h = {};
-  final Map<String, List<double>> _volumes1h = {};
-  final Map<String, List<double>> _closes4h = {};
-  final Map<String, double> _prices = {};
-  final Map<String, String> _trends = {};
+  double roi(double cur) => (entry <= 0 || cur <= 0) ? 0.0 : ((side == 'LONG' ? cur - entry : entry - cur) / entry) * lev * 100.0;
+}
 
-  final RiskManager _risk = RiskManager();
+class ClosedRec {
+  final String symbol, side, tf, reason;
+  final Exchange exchange;
+  final double entry, exit, lev, roiPct, pnlUsdt;
+  ClosedRec(this.exchange, this.symbol, this.side, this.tf, this.entry, this.exit, this.lev, this.roiPct, this.pnlUsdt, this.reason);
+  bool get isWin => pnlUsdt > 0;
+  Map<String, dynamic> toJson() => {
+        'ex': exchange.title,
+        'sym': symbol,
+        'side': side,
+        'tf': tf,
+        'entry': entry,
+        'exit': exit,
+        'lev': lev,
+        'roi': double.parse(roiPct.toStringAsFixed(2)),
+        'pnl': double.parse(pnlUsdt.toStringAsFixed(2)),
+        'reason': reason,
+      };
+}
+
+class ProHome extends StatefulWidget {
+  const ProHome({super.key});
+  @override
+  State<ProHome> createState() => _ProHomeState();
+}
+
+class _ProHomeState extends State<ProHome> {
+  WebSocketChannel? _ws;
   Timer? _timer;
+  Exchange selectedEx = Exchange.binance;
+  final Map<Exchange, bool> isLive = {Exchange.binance: true, Exchange.bybit: false, Exchange.okx: false};
+  bool active = true, showBanner = true, boostRecovery = true;
+  String tf = '15m', query = '';
+  double adapt = 0.80, lev = 20.0, margin = 10.0, stopPoolUsdt = 0.0;
 
-  // Backtest state
-  List<BacktestResult> _backtestResults = [];
-  bool _backtesting = false;
-  String _backtestMsg = '';
+  final List<CoinItem> coins = [
+    CoinItem('BTCUSDT', 'Bitcoin (BTC)', 88500.0, 2.60, 1850000000, 74.0, 'LONG', 90),
+    CoinItem('ETHUSDT', 'Ethereum (ETH)', 3120.0, 1.48, 920000000, 68.0, 'LONG', 84),
+    CoinItem('SOLUSDT', 'Solana (SOL)', 145.20, -2.15, 640000000, 34.0, 'SHORT', 87),
+    CoinItem('BNBUSDT', 'BNB (BNB)', 612.0, 1.64, 410000000, 70.0, 'LONG', 82),
+    CoinItem('XRPUSDT', 'XRP (XRP)', 1.42, -1.85, 530000000, 38.0, 'SHORT', 79),
+    CoinItem('PEPEUSDT', 'Pepe (PEPE)', 0.0000142, 5.40, 480000000, 78.0, 'LONG', 92),
+    CoinItem('USDTUSDT', 'Tether (USDT)', 1.0, 0.02, 5000000000, 50.0, 'LONG', 10),
+    CoinItem('USDCUSDT', 'USDC (USDC)', 1.0, 0.01, 2000000000, 50.0, 'LONG', 10),
+  ];
+  final List<OpenPos> openList = [];
+  final List<ClosedRec> history = [];
 
   @override
   void initState() {
     super.initState();
-    _tabs = TabController(length: 3, vsync: this);
-    WidgetsBinding.instance.addObserver(this);
-    for (final s in WATCH_SYMBOLS) {
-      _closes1h[s] = [];
-      _highs1h[s] = [];
-      _lows1h[s] = [];
-      _volumes1h[s] = [];
-      _closes4h[s] = [];
-    }
-    _loadState();
-    Timer(const Duration(seconds: 4), () {
-      if (!_loaded && mounted) setState(() => _loaded = true);
+    _connectWs();
+    _timer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (!mounted || !active) return;
+      setState(() {
+        for (final c in coins) {
+          _calcSignal(c);
+        }
+        _checkRules();
+      });
     });
   }
 
+  void _connectWs() {
+    final streams = coins.where((c) => !c.isExcluded).map((c) => '${c.symbol.toLowerCase()}@ticker').join('/');
+    try {
+      _ws = WebSocketChannel.connect(Uri.parse('wss://stream.binance.com:9443/stream?streams=$streams'));
+      _ws!.stream.listen((msg) {
+        final d = jsonDecode(msg)['data'];
+        if (d == null || !mounted) return;
+        final sym = d['s']?.toString() ?? '';
+        final p = double.tryParse(d['c']?.toString() ?? '') ?? 0.0;
+        final ch = double.tryParse(d['P']?.toString() ?? '') ?? 0.0;
+        final vol = double.tryParse(d['q']?.toString() ?? '') ?? 0.0;
+        if (p <= 0) return;
+        setState(() {
+          for (final c in coins) {
+            if (c.symbol == sym) {
+              c.price = p;
+              c.change24h = ch;
+              if (vol > 0) c.volume24h = vol;
+              _calcSignal(c);
+            }
+          }
+          _checkRules();
+        });
+      }, onError: (_) => Future.delayed(const Duration(seconds: 4), _connectWs));
+    } catch (_) {}
+  }
 
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    // Save state whenever app goes to background or closes
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive ||
-        state == AppLifecycleState.detached) {
-      _saveState();
+  void _calcSignal(CoinItem c) {
+    if (c.isExcluded) {
+      c.upProb = 50.0;
+      c.side = 'LONG';
+      c.score = 10.0;
+      return;
     }
-    super.didChangeAppLifecycleState(state);
+    final tfMult = {'1m': 1.15, '5m': 1.05, '15m': 1.0, '30m': 0.95, '60m': 0.9}[tf] ?? 1.0;
+    c.upProb = double.parse((52.0 + (c.change24h * 3.2 * tfMult * adapt)).clamp(15.0, 92.0).toStringAsFixed(1));
+    c.side = c.upProb >= 56.0 ? 'LONG' : (c.upProb <= 44.0 ? 'SHORT' : (c.change24h >= 0 ? 'LONG' : 'SHORT'));
+    c.score = double.parse(((c.upProb - 50.0).abs() * 2.0 + min(35.0, c.volume24h / 50000000.0)).clamp(15.0, 99.0).toStringAsFixed(1));
+  }
+
+  void _checkRules() {
+    final closings = <MapEntry<OpenPos, String>>[];
+    for (final pos in openList) {
+      final cur = coins.firstWhere((c) => c.symbol == pos.symbol, orElse: () => coins.first).price;
+      final r = pos.roi(cur);
+      if (r > pos.peakRoi) pos.peakRoi = r;
+      if (r <= pos.slRoi) {
+        closings.add(MapEntry(pos, 'ستوب (-50%)'));
+        continue;
+      }
+      if (boostRecovery && r >= pos.targetRoi * 0.9) {
+        final next = (pos.targetRoi * (stopPoolUsdt > 0 ? 1.5 : 1.25)).clamp(200.0, 1000.0);
+        if (next > pos.targetRoi) {
+          pos.targetRoi = double.parse(next.toStringAsFixed(1));
+          pos.extended = true;
+        }
+      }
+      if (pos.extended && pos.peakRoi >= 200.0 && (pos.peakRoi - r) >= 25.0) {
+        closings.add(MapEntry(pos, 'ربح مضاعف مؤمّن'));
+      }
+    }
+    for (final e in closings) {
+      _close(e.key, e.value);
+    }
+  }
+
+  List<CoinItem> get bestCoins {
+    final l = coins.where((c) => !c.isExcluded && (query.isEmpty || c.symbol.toLowerCase().contains(query.toLowerCase()) || c.name.toLowerCase().contains(query.toLowerCase()))).toList();
+    l.sort((a, b) => b.score.compareTo(a.score));
+    return l;
+  }
+
+  void _open(CoinItem c) {
+    final startTarget = stopPoolUsdt > 0 ? 220.0 : 200.0;
+    setState(() {
+      openList.insert(0, OpenPos('${DateTime.now().microsecondsSinceEpoch}', selectedEx, c.symbol, c.name, c.side, tf, c.price, lev, margin, targetRoi: startTarget));
+    });
+  }
+
+  void _close(OpenPos pos, String reason) {
+    final exitP = coins.firstWhere((c) => c.symbol == pos.symbol, orElse: () => coins.first).price;
+    double r = pos.roi(exitP);
+    if (reason.contains('ستوب')) r = max(r, pos.slRoi);
+    final pnl = (r / 100.0) * pos.margin;
+    setState(() {
+      openList.removeWhere((p) => p.id == pos.id);
+      history.insert(0, ClosedRec(pos.exchange, pos.symbol, pos.side, pos.tf, pos.entry, exitP, pos.lev, r, pnl, reason));
+      if (pnl < 0) stopPoolUsdt += pnl.abs();
+      else if (pnl > 0 && stopPoolUsdt > 0) stopPoolUsdt = max(0.0, stopPoolUsdt - pnl);
+    });
+  }
+
+  Future<void> _copyLog() async {
+    await Clipboard.setData(ClipboardData(text: jsonEncode({
+      'app': 'Ayman Crypto Pro',
+      'exchange': selectedEx.title,
+      'stop_pool_usdt': double.parse(stopPoolUsdt.toStringAsFixed(2)),
+      'trades': history.take(100).map((e) => e.toJson()).toList(),
+    })));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم نسخ السجل.. الصقه هنا لتحليل الاستراتيجية')));
   }
 
   @override
   void dispose() {
-    WakelockPlus.disable();
+    _ws?.sink.close();
     _timer?.cancel();
-    _tabs.dispose();
     super.dispose();
-  }
-
-  Future<void> _loadState() async {
-    try {
-      final data = await StorageService.loadAll().timeout(const Duration(seconds: 5));
-      if (data != null && mounted) {
-        setState(() {
-          // 1. Balance
-          _balance = (data['balance'] as num?)?.toDouble() ?? 1000.0;
-
-          // 2. Settings
-          final settings = (data['settings'] as Map<String, dynamic>?) ?? {};
-          _initialCapital = (settings['initialCapital'] as num?)?.toDouble() ?? 1000.0;
-
-          // 3. Positions
-          final posRaw = (data['positions'] as Map<String, dynamic>?) ?? {};
-          _positions.clear();
-          posRaw.forEach((k, v) {
-            try {
-              _positions[k] = Position.fromJson(Map<String, dynamic>.from(v));
-            } catch (e) {
-              debugPrint('Position load error: $e');
-            }
-          });
-
-          // 4. Trades
-          final tradesRaw = (data['trades'] as List?) ?? [];
-          _trades.clear();
-          for (final t in tradesRaw) {
-            try {
-              _trades.add(TradeRecord.fromJson(Map<String, dynamic>.from(t)));
-            } catch (e) {
-              debugPrint('Trade load error: $e');
-            }
-          }
-
-          // 5. Risk state
-          if (settings['risk'] != null) {
-            _risk.loadFromJson(Map<String, dynamic>.from(settings['risk']));
-          } else {
-            _risk.initialize(_balance);
-          }
-
-          debugPrint('✅ Loaded: balance=$_balance, positions=${_positions.length}, trades=${_trades.length}');
-        });
-      } else {
-        _risk.initialize(_balance);
-      }
-    } catch (e) {
-      debugPrint('Load error: $e');
-      _risk.initialize(_balance);
-    }
-    if (mounted) setState(() => _loaded = true);
-  }
-
-  Future<void> _saveState() async {
-    try {
-      final posMap = <String, dynamic>{};
-      _positions.forEach((k, v) => posMap[k] = v.toJson());
-      await StorageService.saveAll(
-        balance: _balance,
-        positions: posMap,
-        trades: _trades.map((t) => t.toJson()).toList(),
-        settings: {
-          'initialCapital': _initialCapital,
-          'risk': _risk.toJson(),
-        },
-      );
-      debugPrint('💾 Saved: balance=$_balance, positions=${_positions.length}, trades=${_trades.length}');
-    } catch (e) {
-      debugPrint('Save error: $e');
-    }
-  }
-
-  void _toggleBot() {
-    if (_running) {
-      _timer?.cancel();
-      setState(() => _running = false);
-      WakelockPlus.disable();
-    } else {
-      setState(() => _running = true);
-      WakelockPlus.enable();
-      _tick();
-      _timer = Timer.periodic(const Duration(seconds: LOOP_SECONDS), (_) => _tick());
-    }
-  }
-
-  Future<void> _tick() async {
-    for (final sym in WATCH_SYMBOLS) {
-      try {
-        // Fetch 4h candles (only every 4h but simple to fetch every loop)
-        final c4h = await CandleService.fetchCandles(sym, interval: '4h', limit: 250);
-        if (c4h != null && c4h.isNotEmpty) {
-          _closes4h[sym] = c4h.map((c) => c.close).toList();
-        }
-        await Future.delayed(const Duration(milliseconds: 60));
-
-        // Fetch 1h candles
-        final c1h = await CandleService.fetchCandles(sym, interval: '1h', limit: 250);
-        if (c1h == null || c1h.isEmpty) continue;
-        _closes1h[sym] = c1h.map((c) => c.close).toList();
-        _highs1h[sym] = c1h.map((c) => c.high).toList();
-        _lows1h[sym] = c1h.map((c) => c.low).toList();
-        _volumes1h[sym] = c1h.map((c) => c.volume).toList();
-        _prices[sym] = c1h.last.close;
-
-        await Future.delayed(const Duration(milliseconds: 60));
-
-        if (!mounted) return;
-        setState(() => _processSymbol(sym));
-      } catch (e) {
-        debugPrint('Tick error $sym: $e');
-      }
-    }
-    if (mounted) _saveState();
-  }
-
-  void _processSymbol(String sym) {
-    final price = _prices[sym];
-    if (price == null) return;
-
-    // Trend
-    final trend = StrategyAnalyzer.trend4h(closes4h: _closes4h[sym] ?? []);
-    _trends[sym] = trend;
-
-    // Check open position for SL/TP
-    final pos = _positions[sym];
-    if (pos != null) {
-      final slHit = pos.isLong ? price <= pos.stopLoss : price >= pos.stopLoss;
-      final tpHit = pos.isLong ? price >= pos.takeProfit : price <= pos.takeProfit;
-      if (slHit || tpHit) {
-        _closePosition(sym, price, slHit ? 'STOP_LOSS' : 'TAKE_PROFIT');
-        return;
-      }
-    }
-
-    // Analyze for entry
-    final signal = StrategyAnalyzer.analyze(
-      symbol: sym,
-      closes1h: _closes1h[sym] ?? [],
-      highs1h: _highs1h[sym] ?? [],
-      lows1h: _lows1h[sym] ?? [],
-      volumes1h: _volumes1h[sym] ?? [],
-      trend: trend,
-      leverage: _leverage,
-      balance: _balance,
-      riskPct: RiskManager.riskPerTrade,
-    );
-    _signals[sym] = signal;
-
-    _dailyStatus = _risk.statusMessage;
-
-    // Auto-entry if bot is running
-    if (_running && pos == null && signal.isValid) {
-      if (!_risk.canOpen(currentPositions: _positions.length, balance: _balance)) {
-        return;
-      }
-      _openPosition(sym, signal);
-    }
-  }
-
-  void _openPosition(String sym, Signal signal) {
-    final margin = _risk.calculateMargin(
-      balance: _balance,
-      entry: signal.entry,
-      stopLoss: signal.stopLoss,
-      leverage: _leverage,
-    );
-    if (margin <= 0 || margin > _balance) return;
-
-    final size = (margin * _leverage) / signal.entry;
-    _positions[sym] = Position(
-      symbol: sym,
-      entry: signal.entry,
-      size: size,
-      margin: margin,
-      stopLoss: signal.stopLoss,
-      takeProfit: signal.takeProfit,
-      leverage: _leverage,
-      isLong: signal.direction == 'LONG',
-    );
-    _balance -= margin;
-    _risk.recordOpen();
-    _saveState();
-    _trades.insert(0, TradeRecord(
-      symbol: sym,
-      action: signal.direction == 'LONG' ? 'BUY' : 'SELL_SHORT',
-      price: signal.entry,
-      pnl: 0,
-      time: DateTime.now(),
-      isLong: signal.direction == 'LONG',
-    ));
-    NotificationService.show(
-      signal.direction == 'LONG' ? '🟢 شراء $sym' : '🔴 بيع $sym',
-      'سعر: \$${signal.entry.toStringAsFixed(2)} | قوة: ${signal.score}',
-    );
-  }
-
-  void _closePosition(String sym, double price, String reason) {
-    final pos = _positions[sym];
-    if (pos == null) return;
-    final pnl = pos.pnl(price);
-    _balance += pos.margin + pnl;
-    _positions.remove(sym);
-    _risk.recordClose(pnl);
-
-    _trades.insert(0, TradeRecord(
-      symbol: sym,
-      action: reason,
-      price: price,
-      pnl: pnl,
-      time: DateTime.now(),
-      isLong: pos.isLong,
-    ));
-
-    NotificationService.show(
-      pnl >= 0 ? '🎯 ربح $sym' : '🛑 خسارة $sym',
-      '$reason | PnL: \$${pnl.toStringAsFixed(2)} | الرصيد: \$${_balance.toStringAsFixed(2)}',
-    );
-    if (_trades.length > 200) _trades.removeLast();
-    _saveState();
-  }
-
-  void _manualOpen(String sym) {
-    final sig = _signals[sym];
-    if (sig == null || !sig.isValid) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('لا توجد إشارة صالحة'), backgroundColor: Color(0xFFEF4444)),
-      );
-      return;
-    }
-    if (_positions.containsKey(sym)) return;
-    setState(() => _openPosition(sym, sig));
-  }
-
-  void _manualClose(String sym) {
-    final price = _prices[sym];
-    if (price == null) return;
-    setState(() => _closePosition(sym, price, 'MANUAL'));
-  }
-
-  Future<void> _runBacktest() async {
-    setState(() {
-      _backtesting = true;
-      _backtestMsg = 'جاري الاختبار... قد يستغرق دقيقة';
-      _backtestResults = [];
-    });
-
-    try {
-      final results = await BacktestEngine.runAll(
-        symbols: WATCH_SYMBOLS.take(5).toList(),
-        daysToTest: 30,
-      );
-      if (!mounted) return;
-      setState(() {
-        _backtestResults = results;
-        _backtesting = false;
-        _backtestMsg = results.isEmpty ? 'لم تُجمع بيانات كافية' : 'انتهى الاختبار';
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _backtesting = false;
-        _backtestMsg = 'خطأ: $e';
-      });
-    }
   }
 
   @override
   Widget build(BuildContext context) {
-    if (!_loaded) {
-      return const Scaffold(
-        backgroundColor: Color(0xFF0A0E17),
-        body: Center(child: CircularProgressIndicator(color: Color(0xFF4ADE80))),
-      );
-    }
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Swing Trend Bot V9',
-            style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: Row(children: [
-              Container(width: 8, height: 8, decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: _running ? const Color(0xFF4ADE80) : const Color(0xFFEF4444),
-              )),
-              const SizedBox(width: 6),
-              Text(_running ? 'يعمل' : 'متوقف', style: const TextStyle(fontSize: 12)),
-            ]),
-          ),
-        ],
-        bottom: TabBar(
-          controller: _tabs,
-          indicatorColor: const Color(0xFF4ADE80),
-          labelColor: const Color(0xFF4ADE80),
-          unselectedLabelColor: Colors.white54,
-          tabs: const [
-            Tab(text: 'الرئيسية'),
-            Tab(text: 'السجل'),
-            Tab(text: 'الاختبار'),
-          ],
-        ),
-      ),
-      body: Column(children: [
-        _buildBalanceBar(),
-        Expanded(child: TabBarView(controller: _tabs, children: [
-          _buildMain(),
-          _buildTrades(),
-          _buildBacktest(),
-        ])),
-        _buildStartButton(),
-      ]),
-    );
-  }
+    final list = bestCoins;
+    final top = list.isNotEmpty ? list.first : null;
+    final wins = history.where((e) => e.isWin).length;
+    final losses = history.length - wins;
+    final acc = history.isEmpty ? 0.0 : (wins / history.length) * 100.0;
 
-  Widget _buildBalanceBar() {
-    final pnl = _balance - _initialCapital;
-    final pct = _initialCapital > 0 ? (pnl / _initialCapital * 100) : 0.0;
-    final color = pnl >= 0 ? const Color(0xFF4ADE80) : const Color(0xFFEF4444);
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: const BoxDecoration(
-        gradient: LinearGradient(colors: [Color(0xFF1E3A2F), Color(0xFF16241C)]),
-        border: Border(bottom: BorderSide(color: Color(0xFF2A4A3A))),
-      ),
-      child: Column(children: [
-        Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-          Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Text('الرصيد', style: TextStyle(color: Colors.white54, fontSize: 11)),
-            Text('\$${_balance.toStringAsFixed(2)}',
-                style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold, color: Color(0xFF4ADE80))),
-          ]),
-          Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
-            const Text('الربح / الخسارة', style: TextStyle(color: Colors.white54, fontSize: 11)),
-            Text('${pnl >= 0 ? '+' : ''}\$${pnl.toStringAsFixed(2)}',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: color)),
-            Text('${pnl >= 0 ? '+' : ''}${pct.toStringAsFixed(2)}%',
-                style: TextStyle(fontSize: 11, color: color)),
-          ]),
-        ]),
-        if (_dailyStatus.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(top: 6),
-            child: Text(_dailyStatus,
-                style: const TextStyle(fontSize: 10, color: Color(0xFF8892A6))),
-          ),
-      ]),
-    );
-  }
-
-  Widget _buildMain() {
-    return RefreshIndicator(
-      onRefresh: _tick,
-      child: ListView.builder(
-        padding: const EdgeInsets.all(10),
-        itemCount: WATCH_SYMBOLS.length,
-        itemBuilder: (context, i) {
-          final sym = WATCH_SYMBOLS[i];
-          final price = _prices[sym];
-          final signal = _signals[sym];
-          final trend = _trends[sym] ?? '---';
-          final pos = _positions[sym];
-
-          final trendColor = trend == 'BULL' ? const Color(0xFF4ADE80)
-              : trend == 'BEAR' ? const Color(0xFFEF4444)
-              : const Color(0xFF8892A6);
-          final dirColor = signal?.direction == 'LONG' ? const Color(0xFF4ADE80)
-              : signal?.direction == 'SHORT' ? const Color(0xFFEF4444)
-              : const Color(0xFF8892A6);
-          final dirLabel = signal?.direction == 'LONG' ? 'شراء'
-              : signal?.direction == 'SHORT' ? 'بيع'
-              : 'انتظار';
-
-          return Container(
-            margin: const EdgeInsets.only(bottom: 8),
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: const Color(0xFF131A26),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: const Color(0xFF1E2838)),
+    return DefaultTabController(
+      length: 5,
+      child: Scaffold(
+        appBar: AppBar(
+          backgroundColor: const Color(0xFF14181F),
+          title: const Text('Ayman Crypto Pro ⚡', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+          actions: [
+            DropdownButton<Exchange>(
+              value: selectedEx,
+              dropdownColor: const Color(0xFF1E2329),
+              underline: const SizedBox.shrink(),
+              items: Exchange.values.map((e) => DropdownMenuItem(value: e, child: Text(e.title, style: const TextStyle(fontSize: 12)))).toList(),
+              onChanged: (e) { if (e != null) setState(() => selectedEx = e); },
             ),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                Text(sym, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-                Text(price != null ? '\$${price.toStringAsFixed(price < 1 ? 4 : 2)}' : '...',
-                    style: const TextStyle(fontFamily: 'monospace', fontSize: 15, color: Color(0xFF60A5FA))),
-              ]),
-              const SizedBox(height: 6),
-              Wrap(spacing: 6, runSpacing: 4, children: [
-                _chip('اتجاه', trend == 'BULL' ? 'صاعد' : trend == 'BEAR' ? 'هابط' : 'عرضي', trendColor),
-                _chip('إشارة', dirLabel, dirColor),
-                if (signal != null) _chip('قوة', '${signal.score}', dirColor),
-              ]),
-              if (signal != null && signal.reason.isNotEmpty) ...[
-                const SizedBox(height: 4),
-                Text(signal.reason,
-                    style: const TextStyle(color: Color(0xFF8892A6), fontSize: 10)),
-              ],
-              if (pos != null) ...[
-                const SizedBox(height: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF1A2332),
-                    border: Border(right: BorderSide(
-                      color: pos.isLong ? const Color(0xFF4ADE80) : const Color(0xFFEF4444),
-                      width: 3,
-                    )),
-                  ),
-                  child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                    Text(pos.isLong ? 'شراء مفتوح' : 'بيع مفتوح',
-                        style: TextStyle(
-                          color: pos.isLong ? const Color(0xFF4ADE80) : const Color(0xFFEF4444),
-                          fontSize: 12,
-                        )),
-                    Text('دخول: \$${pos.entry.toStringAsFixed(2)} | PnL: ${pos.pnl(price ?? pos.entry) >= 0 ? '+' : ''}\$${pos.pnl(price ?? pos.entry).toStringAsFixed(2)}',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: pos.pnl(price ?? pos.entry) >= 0
-                              ? const Color(0xFF4ADE80)
-                              : const Color(0xFFEF4444),
-                        )),
+            Switch(value: active, activeColor: Colors.greenAccent, onChanged: (v) => setState(() => active = v)),
+          ],
+          bottom: const TabBar(
+            isScrollable: true,
+            indicatorColor: Color(0xFFFCD535),
+            labelColor: Color(0xFFFCD535),
+            tabs: [Tab(text: 'سكالبينج سريع'), Tab(text: 'صفقاتي النشطة'), Tab(text: 'السجل والدقة'), Tab(text: 'البحث العميق'), Tab(text: 'التكيف')],
+          ),
+        ),
+        body: Column(
+          children: [
+            if (showBanner && top != null)
+              Dismissible(
+                key: const ValueKey('banner_pro'),
+                onDismissed: (_) => setState(() => showBanner = false),
+                child: Container(
+                  color: Colors.green[900],
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: Row(children: [
+                    Expanded(child: Text('فرصة: ${top.symbol} (${top.side}) • صعود ${top.upProb}% | تعويض: ${stopPoolUsdt.toStringAsFixed(1)}\$', style: const TextStyle(fontSize: 12))),
+                    ElevatedButton(style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFFCD535)), onPressed: () => _open(top), child: const Text('دخول مكثف', style: TextStyle(color: Colors.black, fontSize: 11))),
                   ]),
                 ),
-              ],
-              const SizedBox(height: 8),
-              Row(children: [
-                const Spacer(),
-                if (pos == null)
-                  ElevatedButton.icon(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: signal?.isValid == true
-                          ? const Color(0xFF16A34A)
-                          : const Color(0xFF1E2838),
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                      minimumSize: Size.zero,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    icon: const Icon(Icons.trending_up, size: 14, color: Colors.white),
-                    label: const Text('فتح صفقة',
-                        style: TextStyle(fontSize: 12, color: Colors.white)),
-                    onPressed: signal?.isValid == true ? () => _manualOpen(sym) : null,
-                  )
-                else
-                  ElevatedButton.icon(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFFDC2626),
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                      minimumSize: Size.zero,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    icon: const Icon(Icons.close, size: 14, color: Colors.white),
-                    label: const Text('إغلاق',
-                        style: TextStyle(fontSize: 12, color: Colors.white)),
-                    onPressed: () => _manualClose(sym),
-                  ),
-              ]),
-            ]),
-          );
-        },
-      ),
-    );
-  }
-
-  Widget _chip(String label, String value, Color color) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-      decoration: BoxDecoration(
-        color: const Color(0xFF1A2332),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Text('$label: $value',
-          style: TextStyle(fontSize: 11, color: color, fontWeight: FontWeight.bold)),
-    );
-  }
-
-  Widget _buildTrades() {
-    final closed = _trades.where((t) => t.pnl != 0).toList();
-    final wins = closed.where((t) => t.pnl > 0).length;
-    final losses = closed.where((t) => t.pnl < 0).length;
-    final totalPnl = closed.fold<double>(0, (s, t) => s + t.pnl);
-    final wr = closed.isEmpty ? 0.0 : (wins / closed.length * 100);
-
-    return Column(children: [
-      Container(
-        margin: const EdgeInsets.all(10),
-        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
-        decoration: BoxDecoration(
-          color: const Color(0xFF131A26),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: const Color(0xFF60A5FA)),
-        ),
-        child: Row(mainAxisAlignment: MainAxisAlignment.spaceAround, children: [
-          _statBox('مفتوحة', '${_positions.length}', const Color(0xFF60A5FA)),
-          _statBox('رابحة', '$wins', const Color(0xFF4ADE80)),
-          _statBox('خاسرة', '$losses', const Color(0xFFEF4444)),
-          _statBox('نجاح', '${wr.toStringAsFixed(0)}%', const Color(0xFFF59E0B)),
-          _statBox('PnL', '${totalPnl >= 0 ? "+" : ""}\$${totalPnl.toStringAsFixed(1)}',
-              totalPnl >= 0 ? const Color(0xFF4ADE80) : const Color(0xFFEF4444)),
-        ]),
-      ),
-      Expanded(
-        child: _trades.isEmpty
-            ? const Center(child: Text('لا توجد صفقات بعد',
-                style: TextStyle(color: Color(0xFF4B5563))))
-            : ListView.builder(
-                padding: const EdgeInsets.all(10),
-                itemCount: _trades.length,
-                itemBuilder: (context, i) {
-                  final t = _trades[i];
-                  Color color = const Color(0xFF4ADE80);
-                  String label = 'شراء';
-                  if (t.action == 'SELL_SHORT') { color = const Color(0xFFEF4444); label = 'بيع'; }
-                  if (t.action == 'STOP_LOSS') { color = const Color(0xFFDC2626); label = 'وقف خسارة'; }
-                  if (t.action == 'TAKE_PROFIT') { color = const Color(0xFF16A34A); label = 'جني ربح'; }
-                  if (t.action == 'MANUAL') { color = const Color(0xFF60A5FA); label = 'يدوي'; }
-
-                  final isEntry = t.action == 'BUY' || t.action == 'SELL_SHORT';
-                  final priceLabel = isEntry ? 'دخول' : 'خروج';
-
-                  return Container(
-                    margin: const EdgeInsets.only(bottom: 6),
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF1A2332),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border(right: BorderSide(color: color, width: 3)),
-                    ),
-                    child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                      Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                        Text('$label ${t.symbol}',
-                            style: TextStyle(color: color, fontWeight: FontWeight.bold, fontSize: 13)),
-                        Text('${t.time.hour}:${t.time.minute.toString().padLeft(2, '0')} | $priceLabel: \$${t.price.toStringAsFixed(4)}',
-                            style: const TextStyle(color: Color(0xFF8892A6), fontSize: 11)),
-                      ]),
-                      if (t.pnl != 0)
-                        Text('${t.pnl >= 0 ? '+' : ''}\$${t.pnl.toStringAsFixed(2)}',
-                            style: TextStyle(
-                              color: t.pnl >= 0 ? const Color(0xFF4ADE80) : const Color(0xFFEF4444),
-                              fontWeight: FontWeight.bold,
-                            )),
+              ),
+            Expanded(
+              child: TabBarView(children: [
+                Column(children: [
+                  Wrap(spacing: 6, children: ['1m', '5m', '15m', '30m', '60m'].map((x) => ChoiceChip(
+                    label: Text(x), selected: tf == x, selectedColor: const Color(0xFFFCD535),
+                    onSelected: (_) => setState(() { tf = x; for (final c in coins) { _calcSignal(c); } }),
+                  )).toList()),
+                  Expanded(child: ListView.builder(itemCount: list.length, itemBuilder: (_, i) {
+                    final c = list[i]; final up = c.upProb >= 55.0;
+                    return Card(
+                      color: up ? const Color(0xFF16241E) : const Color(0xFF1A1F26),
+                      child: ListTile(
+                        title: Row(children: [
+                          Text(c.name, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(color: (up ? Colors.greenAccent : Colors.orangeAccent).withOpacity(0.18), borderRadius: BorderRadius.circular(5)),
+                            child: Text('صعود ${c.upProb}%', style: TextStyle(color: up ? Colors.greenAccent : Colors.orangeAccent, fontSize: 11, fontWeight: FontWeight.bold)),
+                          ),
+                        ]),
+                        subtitle: Text('\$${c.price} | ${c.side} | فرصة ${c.score}%', style: const TextStyle(fontSize: 11)),
+                        trailing: ElevatedButton(style: ElevatedButton.styleFrom(backgroundColor: c.side == 'LONG' ? Colors.green[700] : Colors.red[700]), onPressed: () => _open(c), child: Text('${c.side} $tf', style: const TextStyle(fontSize: 11, color: Colors.white))),
+                      ),
+                    );
+                  })),
+                ]),
+                ListView.builder(itemCount: openList.length, itemBuilder: (_, i) {
+                  final p = openList[i];
+                  final cur = coins.firstWhere((c) => c.symbol == p.symbol, orElse: () => coins.first).price;
+                  final r = p.roi(cur);
+                  return Card(child: ListTile(
+                    title: Text('${p.symbol} • ${p.side} (${p.lev.toInt()}x)'),
+                    subtitle: Text('دخول ${p.entry} | هدف +${p.targetRoi.toInt()}% | ستوب -50%${p.extended ? " ⚡مضاعف" : ""}', style: const TextStyle(fontSize: 11)),
+                    trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                      Text('${r >= 0 ? "+" : ""}${r.toStringAsFixed(1)}%', style: TextStyle(color: r >= 0 ? Colors.greenAccent : Colors.redAccent, fontWeight: FontWeight.bold)),
+                      IconButton(icon: const Icon(Icons.close, color: Colors.redAccent), onPressed: () => _close(p, 'إغلاق يدوي')),
                     ]),
-                  );
-                },
-              ),
-      ),
-    ]);
-  }
-
-  Widget _statBox(String label, String value, Color color) {
-    return Column(mainAxisSize: MainAxisSize.min, children: [
-      Text(value, style: TextStyle(color: color, fontSize: 15, fontWeight: FontWeight.bold)),
-      Text(label, style: const TextStyle(color: Color(0xFF8892A6), fontSize: 10)),
-    ]);
-  }
-
-  Widget _buildBacktest() {
-    return ListView(
-      padding: const EdgeInsets.all(10),
-      children: [
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: const Color(0xFF131A26),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: const Color(0xFF60A5FA)),
-          ),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Text('اختبار الاستراتيجية على بيانات تاريخية',
-                style: TextStyle(color: Color(0xFF60A5FA), fontWeight: FontWeight.bold, fontSize: 13)),
-            const SizedBox(height: 6),
-            const Text('يختبر آخر 500 شمعة 4h + 1000 شمعة 1h لكل عملة',
-                style: TextStyle(color: Color(0xFF8892A6), fontSize: 11)),
-            const SizedBox(height: 10),
-            SizedBox(
-              width: double.infinity,
-              child: ElevatedButton(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF2563EB),
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                ),
-                onPressed: _backtesting ? null : _runBacktest,
-                child: _backtesting
-                    ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-                    : const Text('▶ تشغيل Backtest', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-              ),
+                  ));
+                }),
+                Column(children: [
+                  Padding(padding: const EdgeInsets.all(8), child: Text('إجمالي: ${history.length} | رابحة: $wins | خاسرة: $losses | دقة: ${acc.toStringAsFixed(1)}%')),
+                  Padding(padding: const EdgeInsets.symmetric(horizontal: 10), child: OutlinedButton.icon(icon: const Icon(Icons.copy), label: const Text('نسخ السجل لإرساله هنا'), onPressed: _copyLog)),
+                  Expanded(child: ListView.builder(itemCount: history.length, itemBuilder: (_, i) {
+                    final h = history[i];
+                    return ListTile(
+                      title: Text('${h.symbol} • ${h.side} (${h.reason})'),
+                      subtitle: Text('دخول ${h.entry} -> إغلاق ${h.exit}', style: const TextStyle(fontSize: 11)),
+                      trailing: Text('${h.roiPct >= 0 ? "+" : ""}${h.roiPct.toStringAsFixed(1)}%', style: TextStyle(color: h.isWin ? Colors.greenAccent : Colors.redAccent, fontWeight: FontWeight.bold)),
+                    );
+                  })),
+                ]),
+                Padding(padding: const EdgeInsets.all(10), child: TextField(decoration: const InputDecoration(hintText: 'ابحث عن عملة (BTC, SOL, PEPE)...'), onChanged: (v) => setState(() => query = v))),
+                Padding(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  SwitchListTile(value: boostRecovery, title: const Text('مضاعفة الربح عند استمرار الاتجاه لتعويض الستوب'), onChanged: (v) => setState(() => boostRecovery = v)),
+                  Text('معامل التكيف: ${adapt.toStringAsFixed(2)}x'),
+                  Slider(value: adapt, min: 0.4, max: 1.5, onChanged: (v) => setState(() { adapt = double.parse(v.toStringAsFixed(2)); for (final c in coins) { _calcSignal(c); } })),
+                  Text('الرافعة: ${lev.toInt()}x'),
+                  Slider(value: lev, min: 5, max: 100, onChanged: (v) => setState(() => lev = v)),
+                  SwitchListTile(value: isLive[selectedEx] ?? true, title: Text('حساب ${selectedEx.title}: ${(isLive[selectedEx] ?? true) ? "LIVE" : "TESTNET"}'), onChanged: (v) => setState(() => isLive[selectedEx] = v)),
+                ])),
+              ]),
             ),
-            if (_backtestMsg.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Text(_backtestMsg, style: const TextStyle(color: Color(0xFFF59E0B), fontSize: 11)),
-              ),
-          ]),
-        ),
-        const SizedBox(height: 10),
-        if (_backtestResults.isEmpty && !_backtesting)
-          const Center(
-            child: Padding(
-              padding: EdgeInsets.all(30),
-              child: Text('اضغط "تشغيل Backtest" لاختبار الاستراتيجية',
-                  style: TextStyle(color: Color(0xFF4B5563)), textAlign: TextAlign.center),
-            ),
-          ),
-        for (final r in _backtestResults) _backtestCard(r),
-      ],
-    );
-  }
-
-  Widget _backtestCard(BacktestResult r) {
-    final profitColor = r.isProfitable ? const Color(0xFF4ADE80) : const Color(0xFFEF4444);
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: const Color(0xFF131A26),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: profitColor.withOpacity(0.5)),
-      ),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-          Text(r.symbol, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-            decoration: BoxDecoration(
-              color: profitColor.withOpacity(0.2),
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: Text('${r.profitPct >= 0 ? '+' : ''}${r.profitPct.toStringAsFixed(2)}%',
-                style: TextStyle(color: profitColor, fontWeight: FontWeight.bold, fontSize: 12)),
-          ),
-        ]),
-        const SizedBox(height: 8),
-        _btRow('عدد الصفقات', '${r.totalTrades}'),
-        _btRow('رابحة / خاسرة', '${r.wins} / ${r.losses}'),
-        _btRow('نسبة النجاح', '${r.winRate.toStringAsFixed(1)}%'),
-        _btRow('الرصيد النهائي', '\$${r.finalBalance.toStringAsFixed(2)}'),
-        _btRow('أقصى تراجع', '${r.maxDrawdown.toStringAsFixed(1)}%'),
-        _btRow('Profit Factor', r.profitFactor.toStringAsFixed(2)),
-      ]),
-    );
-  }
-
-  Widget _btRow(String label, String value) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 3),
-      child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-        Text(label, style: const TextStyle(color: Colors.white70, fontSize: 12)),
-        Text(value, style: const TextStyle(color: Color(0xFF60A5FA), fontSize: 12, fontFamily: 'monospace')),
-      ]),
-    );
-  }
-
-  Widget _buildStartButton() {
-    return Container(
-      padding: const EdgeInsets.all(12),
-      color: const Color(0xFF131A26),
-      child: SizedBox(
-        width: double.infinity,
-        child: ElevatedButton(
-          style: ElevatedButton.styleFrom(
-            backgroundColor: _running ? const Color(0xFFDC2626) : const Color(0xFF16A34A),
-            padding: const EdgeInsets.symmetric(vertical: 16),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-          ),
-          onPressed: _toggleBot,
-          child: Text(
-            _running ? 'إيقاف البوت' : 'بدء البوت',
-            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.white),
-          ),
+          ],
         ),
       ),
     );
