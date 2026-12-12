@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:web_socket_channel/web_socket_channel.dart';
 
 void main() => runApp(const AymanCryptoProApp());
 
@@ -82,7 +82,8 @@ class ProHome extends StatefulWidget {
 }
 
 class _ProHomeState extends State<ProHome> {
-  WebSocketChannel? _ws;
+  WebSocket? _socket;
+  StreamSubscription? _sub;
   Timer? _timer;
   Exchange selectedEx = Exchange.binance;
   final Map<Exchange, bool> isLive = {Exchange.binance: true, Exchange.bybit: false, Exchange.okx: false};
@@ -106,7 +107,7 @@ class _ProHomeState extends State<ProHome> {
   @override
   void initState() {
     super.initState();
-    _connectWs();
+    _connectSocket();
     _timer = Timer.periodic(const Duration(seconds: 3), (_) {
       if (!mounted || !active) return;
       setState(() {
@@ -118,31 +119,48 @@ class _ProHomeState extends State<ProHome> {
     });
   }
 
-  void _connectWs() {
+  Future<void> _connectSocket() async {
     final streams = coins.where((c) => !c.isExcluded).map((c) => '${c.symbol.toLowerCase()}@ticker').join('/');
+    final url = 'wss://stream.binance.com:9443/stream?streams=$streams';
     try {
-      _ws = WebSocketChannel.connect(Uri.parse('wss://stream.binance.com:9443/stream?streams=$streams'));
-      _ws!.stream.listen((msg) {
-        final d = jsonDecode(msg)['data'];
-        if (d == null || !mounted) return;
-        final sym = d['s']?.toString() ?? '';
-        final p = double.tryParse(d['c']?.toString() ?? '') ?? 0.0;
-        final ch = double.tryParse(d['P']?.toString() ?? '') ?? 0.0;
-        final vol = double.tryParse(d['q']?.toString() ?? '') ?? 0.0;
-        if (p <= 0) return;
-        setState(() {
-          for (final c in coins) {
-            if (c.symbol == sym) {
-              c.price = p;
-              c.change24h = ch;
-              if (vol > 0) c.volume24h = vol;
-              _calcSignal(c);
+      await _sub?.cancel();
+      await _socket?.close();
+      final ws = await WebSocket.connect(url);
+      if (!mounted) {
+        await ws.close();
+        return;
+      }
+      _socket = ws;
+      _sub = ws.listen(
+        (msg) {
+          final decoded = jsonDecode(msg.toString());
+          final d = decoded is Map ? decoded['data'] : null;
+          if (d is! Map || !mounted) return;
+          final sym = d['s']?.toString() ?? '';
+          final p = double.tryParse(d['c']?.toString() ?? '') ?? 0.0;
+          final ch = double.tryParse(d['P']?.toString() ?? '') ?? 0.0;
+          final vol = double.tryParse(d['q']?.toString() ?? '') ?? 0.0;
+          if (p <= 0) return;
+          setState(() {
+            for (final c in coins) {
+              if (c.symbol == sym) {
+                c.price = p;
+                c.change24h = ch;
+                if (vol > 0) c.volume24h = vol;
+                _calcSignal(c);
+              }
             }
-          }
-          _checkRules();
-        });
-      }, onError: (_) => Future.delayed(const Duration(seconds: 4), _connectWs));
-    } catch (_) {}
+            _checkRules();
+          });
+        },
+        onError: (_) => Future.delayed(const Duration(seconds: 4), _connectSocket),
+        onDone: () {
+          if (mounted) Future.delayed(const Duration(seconds: 4), _connectSocket);
+        },
+      );
+    } catch (_) {
+      if (mounted) Future.delayed(const Duration(seconds: 4), _connectSocket);
+    }
   }
 
   void _calcSignal(CoinItem c) {
@@ -223,7 +241,8 @@ class _ProHomeState extends State<ProHome> {
 
   @override
   void dispose() {
-    _ws?.sink.close();
+    _sub?.cancel();
+    _socket?.close();
     _timer?.cancel();
     super.dispose();
   }
