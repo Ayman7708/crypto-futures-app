@@ -22,7 +22,7 @@ String fp(double p) => p <= 0
 
 class Coin {
   final String sym, name, cgId, ccId;
-  double price, prevPrice, chg, vol, rsi, emaDiff, ai, up;
+  double price, prevPrice, chg, vol, rsi, emaDiff, ai, up, fundingRate;
   String side;
   bool scalpOk, sideRange;
   Coin(this.sym, this.name, this.price, this.chg, this.vol,
@@ -33,6 +33,7 @@ class Coin {
       this.emaDiff = 0,
       this.ai = 75,
       this.up = 50,
+      this.fundingRate = 0.0001,
       this.side = 'LONG',
       this.scalpOk = false,
       this.sideRange = false});
@@ -43,9 +44,9 @@ class Coin {
 
 class Pos {
   final String id, sym, side, tf;
-  double entry, margin, sl, target, peak, lockFloor;
+  double entry, margin, sl, target, peak, lockFloor, feePaid, fundingPaid;
   final double lev;
-  int legs;
+  int legs, fundingTicks;
   bool ext, locked;
   Pos(this.id, this.sym, this.side, this.tf, this.entry, this.lev, this.margin,
       {this.legs = 1,
@@ -53,14 +54,31 @@ class Pos {
       this.target = 200,
       this.peak = 0,
       this.lockFloor = 0,
+      this.feePaid = 0,
+      this.fundingPaid = 0,
+      this.fundingTicks = 0,
       this.ext = false,
       this.locked = false});
-  double roi(double cur) => entry <= 0 || cur <= 0
-      ? 0
-      : (side == 'LONG' ? (cur - entry) / entry : (entry - cur) / entry) * lev * 100;
-  double pnl(double cur) => (roi(cur) / 100) * margin;
+
+  double get notional => margin * lev;
+
+  double grossRoi(double cur) {
+    if (entry <= 0 || cur <= 0) return 0;
+    final rawMove = side == 'LONG' ? (cur - entry) / entry : (entry - cur) / entry;
+    return (rawMove * lev * 100).clamp(-100.0, 2000.0);
+  }
+
+  double grossPnl(double cur) => (grossRoi(cur) / 100.0) * margin;
+
+  // صافي الربح أو الخسارة بعد خصم رسوم التداول والتمويل
+  double netPnl(double cur, {double estCloseFee = 0}) =>
+      grossPnl(cur) - feePaid - fundingPaid - estCloseFee;
+
+  double netRoi(double cur, {double estCloseFee = 0}) =>
+      margin <= 0 ? 0 : (netPnl(cur, estCloseFee: estCloseFee) / margin) * 100.0;
+
   double priceAtRoi(double r) {
-    final move = (r / 100) / max(1.0, lev);
+    final move = (r / 100.0) / max(1.0, lev);
     return max(1e-8, side == 'LONG' ? entry * (1 + move) : entry * (1 - move));
   }
 
@@ -77,6 +95,9 @@ class Pos {
         'target': target,
         'peak': peak,
         'lockFloor': lockFloor,
+        'feePaid': feePaid,
+        'fundingPaid': fundingPaid,
+        'fundingTicks': fundingTicks,
         'ext': ext,
         'locked': locked,
       };
@@ -86,13 +107,16 @@ class Pos {
         '${m['side']}',
         '${m['tf']}',
         (m['entry'] as num).toDouble(),
-        (m['lev'] as num?)?.toDouble() ?? 50,
+        (m['lev'] as num?)?.toDouble() ?? 20,
         (m['margin'] as num).toDouble(),
         legs: (m['legs'] as num?)?.toInt() ?? 1,
         sl: (m['sl'] as num?)?.toDouble() ?? -50,
         target: (m['target'] as num?)?.toDouble() ?? 200,
         peak: (m['peak'] as num?)?.toDouble() ?? 0,
         lockFloor: max(0.0, (m['lockFloor'] as num?)?.toDouble() ?? 0),
+        feePaid: max(0.0, (m['feePaid'] as num?)?.toDouble() ?? 0),
+        fundingPaid: (m['fundingPaid'] as num?)?.toDouble() ?? 0,
+        fundingTicks: (m['fundingTicks'] as num?)?.toInt() ?? 0,
         ext: m['ext'] == true,
         locked: m['locked'] == true,
       );
@@ -100,9 +124,10 @@ class Pos {
 
 class Hist {
   final String sym, side, reason;
-  final double entry, exit, roi, pnl;
+  final double entry, exit, roi, pnl, fees, funding;
   final bool win;
-  Hist(this.sym, this.side, this.entry, this.exit, this.roi, this.pnl, this.reason, this.win);
+  Hist(this.sym, this.side, this.entry, this.exit, this.roi, this.pnl, this.fees, this.funding,
+      this.reason, this.win);
   Map<String, dynamic> j() => {
         'sym': sym,
         'side': side,
@@ -110,6 +135,8 @@ class Hist {
         'exit': exit,
         'roi': roi,
         'pnl': pnl,
+        'fees': fees,
+        'funding': funding,
         'reason': reason,
         'win': win,
       };
@@ -120,6 +147,8 @@ class Hist {
         (m['exit'] as num).toDouble(),
         (m['roi'] as num).toDouble(),
         (m['pnl'] as num).toDouble(),
+        (m['fees'] as num?)?.toDouble() ?? 0,
+        (m['funding'] as num?)?.toDouble() ?? 0,
         '${m['reason']}',
         m['win'] == true,
       );
@@ -136,36 +165,40 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   Timer? t1, t2;
   bool on = true, autoOpen = true, boost = true, online = false, syncing = false;
   String tf = '15m', q = '', sortBy = 'ai', srcLabel = 'SIM';
-  double cap = 50, lev = 50, adapt = 0.85, recPool = 0;
-  int lossStreak = 0, wins = 0, losses = 0;
+  // افتراضياً رافعة 20x واقعية ورسوم تداول 0.05% (Taker) + رسوم تمويل دورية
+  double cap = 50, lev = 20, adapt = 0.85, recPool = 0;
+  static const double takerFeeRate = 0.0005; // 0.05% لكل جانب (فتح / إغلاق)
+  static const double slippageRate = 0.0003; // 0.03% انزلاق سعري تقديري
+  int lossStreak = 0, wins = 0, losses = 0, cycleCount = 0;
+  double totalFeesPaid = 0, totalFundingPaid = 0;
   DateTime? lastAuto, lastSync, lastSrcSwitch;
 
   final coins = <Coin>[
-    Coin('BTCUSDT', 'Bitcoin', 88500, 2.5, 1e9, cgId: 'bitcoin', ccId: 'bitcoin'),
-    Coin('ETHUSDT', 'Ethereum', 3120, 1.7, 7e8, cgId: 'ethereum', ccId: 'ethereum'),
-    Coin('SOLUSDT', 'Solana', 145, -2.2, 5e8, cgId: 'solana', ccId: 'solana'),
-    Coin('BNBUSDT', 'BNB', 612, 1.8, 4e8, cgId: 'binancecoin', ccId: 'bnb'),
-    Coin('XRPUSDT', 'XRP', 1.42, -1.9, 4e8, cgId: 'ripple', ccId: 'xrp'),
-    Coin('PEPEUSDT', 'Pepe', 0.000014, 5.6, 4e8, cgId: 'pepe', ccId: 'pepe'),
-    Coin('DOGEUSDT', 'Dogecoin', 0.245, 3.1, 3e8, cgId: 'dogecoin', ccId: 'dogecoin'),
-    Coin('SUIUSDT', 'Sui', 3.45, 4.2, 3e8, cgId: 'sui', ccId: 'sui'),
-    Coin('UNIUSDT', 'Uniswap', 9.8, 2.2, 2e8, cgId: 'uniswap', ccId: 'uniswap'),
-    Coin('LDOUSDT', 'Lido DAO', 1.54, -1.8, 1.5e8, cgId: 'lido-dao', ccId: 'lido-dao'),
-    Coin('GRTUSDT', 'The Graph', 0.215, 2.4, 1.4e8, cgId: 'the-graph', ccId: 'the-graph'),
-    Coin('KAIAUSDT', 'Kaia', 0.168, 3.3, 1.5e8, cgId: 'kaia', ccId: 'kaia'),
-    Coin('SOSOUSDT', 'SoSoValue', 0.68, 4.7, 1.2e8, cgId: 'sosovalue', ccId: 'sosovalue'),
-    Coin('ZROUSDT', 'LayerZero', 3.92, 2.8, 1.8e8, cgId: 'layerzero', ccId: 'layerzero'),
-    Coin('AEROUSDT', 'Aerodrome', 1.18, 3.5, 1.3e8, cgId: 'aerodrome-finance', ccId: 'aerodrome-finance'),
-    Coin('SENTUSDT', 'Sentient', 0.02628, 2.6, 1.1e8, cgId: 'sentient', ccId: 'sentient'),
-    Coin('JASMYUSDT', 'JasmyCoin', 0.0245, -2.1, 1.6e8, cgId: 'jasmycoin', ccId: 'jasmy'),
-    Coin('NEARUSDT', 'Near', 5.15, 2.7, 2e8, cgId: 'near', ccId: 'near-protocol'),
-    Coin('APTUSDT', 'Aptos', 9.85, 2.0, 1.9e8, cgId: 'aptos', ccId: 'aptos'),
-    Coin('LINKUSDT', 'Chainlink', 18.9, 2.1, 2.2e8, cgId: 'chainlink', ccId: 'chainlink'),
+    Coin('BTCUSDT', 'Bitcoin', 88500, 2.5, 1e9, cgId: 'bitcoin', ccId: 'bitcoin', fundingRate: 0.0001),
+    Coin('ETHUSDT', 'Ethereum', 3120, 1.7, 7e8, cgId: 'ethereum', ccId: 'ethereum', fundingRate: 0.0001),
+    Coin('SOLUSDT', 'Solana', 145, -2.2, 5e8, cgId: 'solana', ccId: 'solana', fundingRate: 0.00015),
+    Coin('BNBUSDT', 'BNB', 612, 1.8, 4e8, cgId: 'binancecoin', ccId: 'bnb', fundingRate: 0.0001),
+    Coin('XRPUSDT', 'XRP', 1.42, -1.9, 4e8, cgId: 'ripple', ccId: 'xrp', fundingRate: 0.00012),
+    Coin('PEPEUSDT', 'Pepe', 0.000014, 5.6, 4e8, cgId: 'pepe', ccId: 'pepe', fundingRate: 0.0002),
+    Coin('DOGEUSDT', 'Dogecoin', 0.245, 3.1, 3e8, cgId: 'dogecoin', ccId: 'dogecoin', fundingRate: 0.00015),
+    Coin('SUIUSDT', 'Sui', 3.45, 4.2, 3e8, cgId: 'sui', ccId: 'sui', fundingRate: 0.00018),
+    Coin('UNIUSDT', 'Uniswap', 9.8, 2.2, 2e8, cgId: 'uniswap', ccId: 'uniswap', fundingRate: 0.0001),
+    Coin('LDOUSDT', 'Lido DAO', 1.54, -1.8, 1.5e8, cgId: 'lido-dao', ccId: 'lido-dao', fundingRate: 0.0001),
+    Coin('GRTUSDT', 'The Graph', 0.215, 2.4, 1.4e8, cgId: 'the-graph', ccId: 'the-graph', fundingRate: 0.0001),
+    Coin('KAIAUSDT', 'Kaia', 0.168, 3.3, 1.5e8, cgId: 'kaia', ccId: 'kaia', fundingRate: 0.00015),
+    Coin('SOSOUSDT', 'SoSoValue', 0.68, 4.7, 1.2e8, cgId: 'sosovalue', ccId: 'sosovalue', fundingRate: 0.00015),
+    Coin('ZROUSDT', 'LayerZero', 3.92, 2.8, 1.8e8, cgId: 'layerzero', ccId: 'layerzero', fundingRate: 0.00012),
+    Coin('AEROUSDT', 'Aerodrome', 1.18, 3.5, 1.3e8, cgId: 'aerodrome-finance', ccId: 'aerodrome-finance', fundingRate: 0.00015),
+    Coin('SENTUSDT', 'Sentient', 0.02628, 2.6, 1.1e8, cgId: 'sentient', ccId: 'sentient', fundingRate: 0.00015),
+    Coin('JASMYUSDT', 'JasmyCoin', 0.0245, -2.1, 1.6e8, cgId: 'jasmycoin', ccId: 'jasmy', fundingRate: 0.00015),
+    Coin('NEARUSDT', 'Near', 5.15, 2.7, 2e8, cgId: 'near', ccId: 'near-protocol', fundingRate: 0.0001),
+    Coin('APTUSDT', 'Aptos', 9.85, 2.0, 1.9e8, cgId: 'aptos', ccId: 'aptos', fundingRate: 0.0001),
+    Coin('LINKUSDT', 'Chainlink', 18.9, 2.1, 2.2e8, cgId: 'chainlink', ccId: 'chainlink', fundingRate: 0.0001),
   ];
   final pos = <Pos>[];
   final hist = <Hist>[];
   final notes = <String>[
-    'بدء البوت برأس مال 50\$ | ستوب -50% | هدف 200%+ يتضاعف لتعويض الستوب.'
+    'بدء البوت برأس مال 50\$ | حساب رسوم التداول والتمويل والانزلاق السعري بواقعية.'
   ];
 
   File get _f => File('${Directory.systemTemp.path}/ayman_crypto_state_fixed.json');
@@ -190,6 +223,16 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     return i >= 0 && i + 1 < order.length ? order[i + 1] : '60m';
   }
 
+  double _execPrice(double marketPrice, String side, {required bool isEntry}) {
+    if (marketPrice <= 0) return marketPrice;
+    // في الدخول: LONG يشتري بسعر أعلى قليلاً، SHORT يبيع بسعر أقل قليلاً
+    // في الخروج: LONG يبيع بسعر أقل قليلاً، SHORT يشتري بسعر أعلى قليلاً
+    final adverse = isEntry
+        ? (side == 'LONG' ? (1 + slippageRate) : (1 - slippageRate))
+        : (side == 'LONG' ? (1 - slippageRate) : (1 + slippageRate));
+    return max(1e-8, marketPrice * adverse);
+  }
+
   Future<void> save() async {
     try {
       await _f.writeAsString(
@@ -205,6 +248,8 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
           'lossStreak': lossStreak,
           'wins': wins,
           'losses': losses,
+          'totalFeesPaid': totalFeesPaid,
+          'totalFundingPaid': totalFundingPaid,
           'pos': pos.map((e) => e.j()).toList(),
           'hist': hist.take(250).map((e) => e.j()).toList(),
           'notes': notes.take(150).toList(),
@@ -236,12 +281,14 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         boost = d['boost'] != false;
         tf = '${d['tf'] ?? '15m'}';
         cap = max(0.0, (d['cap'] as num?)?.toDouble() ?? 50);
-        lev = (d['lev'] as num?)?.toDouble() ?? 50;
+        lev = ((d['lev'] as num?)?.toDouble() ?? 20).clamp(1, 100);
         adapt = (d['adapt'] as num?)?.toDouble() ?? 0.85;
         recPool = max(0.0, (d['recPool'] as num?)?.toDouble() ?? 0);
         lossStreak = (d['lossStreak'] as num?)?.toInt() ?? 0;
         wins = (d['wins'] as num?)?.toInt() ?? 0;
         losses = (d['losses'] as num?)?.toInt() ?? 0;
+        totalFeesPaid = max(0.0, (d['totalFeesPaid'] as num?)?.toDouble() ?? 0);
+        totalFundingPaid = (d['totalFundingPaid'] as num?)?.toDouble() ?? 0;
         if (d['pos'] is List) {
           pos
             ..clear()
@@ -274,12 +321,14 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
       lossStreak = 0;
       wins = 0;
       losses = 0;
+      totalFeesPaid = 0;
+      totalFundingPaid = 0;
       adapt = 0.85;
       pos.clear();
       hist.clear();
       notes
         ..clear()
-        ..add('🔄 تصفير آمن: جلسة جديدة برأس مال 50\$ | ستوب -50% | هدف 200%+.');
+        ..add('🔄 تصفير آمن: جلسة جديدة برأس مال 50\$ مع حساب رسوم التداول والتمويل.');
     });
     save();
   }
@@ -298,6 +347,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     );
     c.rsi = double.parse((50 + c.chg * 2.2 * w + c.emaDiff * 0.35).clamp(18, 82).toStringAsFixed(1));
     c.side = c.up >= 52 ? 'LONG' : (c.up <= 48 ? 'SHORT' : (c.chg >= 0 ? 'LONG' : 'SHORT'));
+    c.fundingRate = double.parse((0.0001 + (c.chg.abs() * 0.00001)).clamp(0.00005, 0.0005).toStringAsFixed(6));
 
     c.sideRange = c.chg.abs() < 0.8 && tickMove.abs() < 0.04;
 
@@ -456,11 +506,15 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
               final rawP = valsP.reduce((a, b) => a + b) / valsP.length;
               final ch = valsC.reduce((a, b) => a + b) / valsC.length;
               final jumpPct = c.price > 0 ? ((rawP - c.price).abs() / c.price) * 100 : 0.0;
-              final smoothedP = (switched && jumpPct > 1.5 && pos.any((p) => p.sym == c.sym))
-                  ? (c.price * 0.7 + rawP * 0.3)
-                  : rawP;
+              // منع قفزات الأسعار غير المنطقية التي تخلق أرباحاً وهمية 10000%+
+              double safeP = rawP;
+              if (c.price > 0 && jumpPct > 8.0) {
+                safeP = c.price * (1 + (rawP > c.price ? 0.03 : -0.03));
+              } else if (switched && jumpPct > 1.5 && pos.any((p) => p.sym == c.sym)) {
+                safeP = c.price * 0.7 + rawP * 0.3;
+              }
               c.prevPrice = c.price;
-              c.price = smoothedP;
+              c.price = safeP;
               c.chg = ch;
               c.vol = maxV;
               calc(c);
@@ -498,10 +552,14 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   void openManualPos(Coin c, {double? customMargin}) {
     if (c.price <= 0) return;
     final m = (customMargin ?? _nextStageMargin(null, c)).clamp(0.5, cap);
-    if (cap < m || m < 0.5) return;
+    final openFee = m * lev * takerFeeRate;
+    if (cap < m + openFee || m < 0.5) return;
+    final execEntry = _execPrice(c.price, c.side, isEntry: true);
     final initTarget = (lossStreak >= 2 || recPool > 0) ? 250.0 : 200.0;
+
     setState(() {
-      cap = max(0.0, cap - m);
+      cap = max(0.0, cap - m - openFee);
+      totalFeesPaid += openFee;
       pos.insert(
         0,
         Pos(
@@ -509,19 +567,21 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
           c.sym,
           c.side,
           tf,
-          c.price,
+          execEntry,
           lev,
           m,
           legs: 1,
           sl: -50,
           target: initTarget,
+          feePaid: openFee,
+          fundingPaid: 0,
           peak: 0,
           lockFloor: 0,
         ),
       );
       notes.insert(
         0,
-        '📥 دخول يدوي ${c.sym} ${c.side} @ \$${fp(c.price)} | هامش ${m.toStringAsFixed(2)}\$ | هدف +${initTarget.toInt()}%',
+        '📥 دخول ${c.sym} ${c.side} @ \$${fp(execEntry)} | هامش ${m.toStringAsFixed(2)}\$ | رسوم فتح ${openFee.toStringAsFixed(3)}\$',
       );
     });
     save();
@@ -533,10 +593,13 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     final existing = idx >= 0 ? pos[idx] : null;
     if (existing != null && existing.legs >= 3) return;
     final addM = _nextStageMargin(existing, c);
-    if (addM < 0.75) return;
+    final addFee = addM * lev * takerFeeRate;
+    if (addM < 0.75 || cap < addM + addFee) return;
+    final execPrice = _execPrice(c.price, c.side, isEntry: true);
 
     setState(() {
-      cap = max(0.0, cap - addM);
+      cap = max(0.0, cap - addM - addFee);
+      totalFeesPaid += addFee;
       if (existing == null) {
         final initTarget = (lossStreak >= 2 || recPool > 0) ? 250.0 : 200.0;
         pos.insert(
@@ -546,35 +609,38 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
             c.sym,
             c.side,
             tf,
-            c.price,
+            execPrice,
             lev,
             addM,
             legs: 1,
             sl: -50,
             target: initTarget,
+            feePaid: addFee,
+            fundingPaid: 0,
             peak: 0,
             lockFloor: 0,
           ),
         );
         notes.insert(
           0,
-          '⚡ موجة ${c.sym} ${c.side} @ \$${fp(c.price)} | هامش ${addM.toStringAsFixed(2)}\$ | هدف +${initTarget.toInt()}%',
+          '⚡ موجة ${c.sym} ${c.side} @ \$${fp(execPrice)} | هامش ${addM.toStringAsFixed(2)}\$ | رسوم ${addFee.toStringAsFixed(3)}\$',
         );
       } else {
         final totalM = existing.margin + addM;
-        existing.entry = ((existing.entry * existing.margin) + (c.price * addM)) / totalM;
+        existing.entry = ((existing.entry * existing.margin) + (execPrice * addM)) / totalM;
         existing.margin = totalM;
         existing.legs += 1;
+        existing.feePaid += addFee;
         existing.sl = -50;
         existing.target = max(200.0, (existing.target * 0.95) + (recPool > 0 ? 50.0 : 0.0));
-        final curR = existing.roi(c.price);
+        final curR = existing.grossRoi(c.price);
         existing.peak = max(0.0, curR);
         existing.locked = false;
         existing.lockFloor = 0.0;
         existing.ext = false;
         notes.insert(
           0,
-          '🔁 تعزيز موجة ${c.sym} ${c.side} (مرحلة ${existing.legs}) | متوسط \$${fp(existing.entry)}',
+          '🔁 تعزيز ${c.sym} ${c.side} (مرحلة ${existing.legs}) | متوسط \$${fp(existing.entry)} | رسوم ${addFee.toStringAsFixed(3)}\$',
         );
       }
     });
@@ -583,47 +649,72 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
 
   void closePos(Pos p, String reason) {
     final c = coins.firstWhere((e) => e.sym == p.sym, orElse: () => coins.first);
-    final exP = c.price;
-    double r = p.roi(exP);
+    final exP = _execPrice(c.price, p.side, isEntry: false);
+    final closeFee = p.notional * takerFeeRate;
+    final totalPosFees = p.feePaid + closeFee;
+    double r = p.grossRoi(exP);
     if (reason.contains('-50%')) r = min(r, p.sl);
-    final isProfitExit = reason.contains('تأمين') || reason.contains('جني') || reason.contains('هدف');
-    if (isProfitExit && r <= 0) return;
+    if (reason.contains('تصفية')) r = -95.0;
 
-    final returned = max(0.0, p.margin * (1 + r / 100));
-    final pnl = returned - p.margin;
-    final isWin = pnl >= 0;
+    final isProfitExit = reason.contains('تأمين') || reason.contains('جني') || reason.contains('هدف');
+    final grossDollar = (r / 100.0) * p.margin;
+    final netDollar = grossDollar - closeFee - p.fundingPaid;
+    final netRoiPct = p.margin > 0 ? (netDollar / p.margin) * 100.0 : 0.0;
+
+    if (isProfitExit && netDollar <= 0) return;
+
+    final returned = max(0.0, p.margin + netDollar);
+    final isWin = netDollar >= 0;
 
     setState(() {
       pos.removeWhere((e) => e.id == p.id);
       cap = max(0.0, cap + returned);
+      totalFeesPaid += closeFee;
       if (isWin) {
         wins += 1;
         lossStreak = 0;
-        recPool = max(0.0, recPool - pnl);
+        recPool = max(0.0, recPool - netDollar);
         adapt = (adapt + 0.03).clamp(0.45, 1.45);
         notes.insert(
           0,
-          '✅ جني ربح ${p.sym} ($reason) +${pnl.toStringAsFixed(2)}\$ (${r.toStringAsFixed(1)}%) | الرصيد: ${cap.toStringAsFixed(2)}\$',
+          '✅ إغلاق ${p.sym} ($reason) صافي +${netDollar.toStringAsFixed(2)}\$ (${netRoiPct.toStringAsFixed(1)}%) بعد رسوم ${totalPosFees.toStringAsFixed(3)}\$ | الرصيد: ${cap.toStringAsFixed(2)}\$',
         );
       } else {
         losses += 1;
         lossStreak += 1;
-        recPool += pnl.abs();
+        recPool += netDollar.abs();
         adapt = (adapt - 0.04).clamp(0.45, 1.45);
         notes.insert(
           0,
-          '❌ ستوب ${p.sym} ${pnl.toStringAsFixed(2)}\$ (سلسلة خسائر: $lossStreak) | للتعويض: ${recPool.toStringAsFixed(2)}\$',
+          '❌ إغلاق ${p.sym} ($reason) صافي ${netDollar.toStringAsFixed(2)}\$ (${netRoiPct.toStringAsFixed(1)}%) شاملة الرسوم | الرصيد: ${cap.toStringAsFixed(2)}\$',
         );
       }
-      hist.insert(0, Hist(p.sym, p.side, p.entry, exP, r, pnl, reason, isWin));
+      hist.insert(
+        0,
+        Hist(
+          p.sym,
+          p.side,
+          p.entry,
+          exP,
+          netRoiPct,
+          netDollar,
+          totalPosFees,
+          p.fundingPaid,
+          reason,
+          isWin,
+        ),
+      );
     });
     save();
   }
 
   void cycle() {
     if (!on || !mounted) return;
+    cycleCount += 1;
     final now = DateTime.now();
     final inSwitchGrace = lastSrcSwitch != null && now.difference(lastSrcSwitch!).inSeconds < 8;
+    // خصم رسوم التمويل الدورية كل 30 دورة (حوالي دقيقة واحدة للمحاكاة السريعة)
+    final applyFunding = (cycleCount % 30 == 0);
 
     setState(() {
       for (final c in coins) {
@@ -631,22 +722,43 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         if (!online) {
           c.prevPrice = c.price;
           final dir = c.side == 'LONG' ? 1.0 : -1.0;
-          final wave = dir * (0.0012 + rng.nextDouble() * 0.0025);
-          final noise = (rng.nextDouble() - 0.5) * 0.002;
+          final wave = dir * (0.0008 + rng.nextDouble() * 0.0018);
+          final noise = (rng.nextDouble() - 0.5) * 0.0015;
           c.price = max(1e-8, c.price * (1 + wave + noise));
         }
         calc(c);
+      }
+
+      if (applyFunding) {
+        for (final p in pos) {
+          final c = coins.firstWhere((e) => e.sym == p.sym, orElse: () => coins.first);
+          // LONG يدفع التمويل عند موجبية المعدل، SHORT يدفع عند سالبيته
+          final dirMult = p.side == 'LONG' ? 1.0 : -1.0;
+          final fCost = p.notional * c.fundingRate * dirMult;
+          p.fundingPaid += fCost;
+          p.fundingTicks += 1;
+          totalFundingPaid += fCost;
+        }
       }
 
       if (!inSwitchGrace) {
         final toClose = <MapEntry<Pos, String>>[];
         for (final p in pos) {
           final c = coins.firstWhere((e) => e.sym == p.sym, orElse: () => coins.first);
-          final r = p.roi(c.price);
-          if (r > p.peak && (r - p.peak) <= 250) {
+          final closeFee = p.notional * takerFeeRate;
+          final r = p.grossRoi(c.price);
+          final netR = p.netRoi(c.price, estCloseFee: closeFee);
+          final netD = p.netPnl(c.price, estCloseFee: closeFee);
+
+          if (r > p.peak && (r - p.peak) <= 200) {
             p.peak = r;
           } else if (p.peak <= 0 && r > 0) {
             p.peak = r;
+          }
+
+          if (r <= -90.0) {
+            toClose.add(MapEntry(p, 'تصفية المركز'));
+            continue;
           }
 
           if (r <= p.sl) {
@@ -662,20 +774,20 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
             p.lockFloor = max(p.lockFloor, max(40.0, p.peak * 0.55));
           }
 
-          if (p.locked && r > 0 && r <= p.lockFloor) {
-            toClose.add(MapEntry(p, 'تأمين ربح (+${r.toStringAsFixed(0)}%)'));
+          if (p.locked && netD > 0 && r <= p.lockFloor) {
+            toClose.add(MapEntry(p, 'تأمين ربح (+${netR.toStringAsFixed(0)}%)'));
             continue;
           }
-          if (p.peak >= 140 && (p.peak - r) >= 45 && r >= 75) {
+          if (p.peak >= 140 && (p.peak - r) >= 45 && r >= 75 && netD > 0) {
             toClose.add(MapEntry(p, 'جني ربح عند التصحيح'));
             continue;
           }
           if (boost && r >= p.target * 0.92) {
             final mult = recPool > 0 ? 1.5 : 1.3;
-            p.target = (p.target * mult).clamp(200, 2000);
+            p.target = (p.target * mult).clamp(200, 1500);
             p.ext = true;
           }
-          if (p.ext && p.peak >= 200 && (p.peak - r) >= 35 && r >= 100) {
+          if (p.ext && p.peak >= 200 && (p.peak - r) >= 35 && r >= 100 && netD > 0) {
             toClose.add(MapEntry(p, 'هدف ممتد +200%'));
           }
         }
@@ -706,6 +818,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     final t2 = 140.0;
     final t3 = (lossStreak >= 2 || recPool > 0) ? 250.0 : 200.0;
     final m = _nextStageMargin(null, c);
+    final estFee = m * lev * takerFeeRate * 2;
     final openSameCount = pos.where((p) => p.sym == c.sym && p.side == c.side).length;
     showModalBottomSheet(
       context: context,
@@ -716,12 +829,12 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('${c.name} (${c.sym}) • ${c.side} • فريم $tf',
+            Text('${c.name} (${c.sym}) • ${c.side} • رافعة ${lev.toInt()}x • فريم $tf',
                 style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
             const SizedBox(height: 4),
             Text(
-              'نسبة النجاح: ${c.ai}% | ${c.dirLabel} | RSI: ${c.rsi} | متاح: ${cap.toStringAsFixed(2)}\$ | مفتوح منها: $openSameCount',
-              style: const TextStyle(fontSize: 11.5),
+              'نجاح: ${c.ai}% | ${c.dirLabel} | تمويل: ${(c.fundingRate * 100).toStringAsFixed(3)}% | رسوم تقديرية: ${estFee.toStringAsFixed(3)}\$ | مفتوح: $openSameCount',
+              style: const TextStyle(fontSize: 11),
             ),
             const SizedBox(height: 8),
             Text('سعر الدخول الحالي: \$${fp(c.price)}'),
@@ -756,10 +869,10 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
                   style: ElevatedButton.styleFrom(backgroundColor: Colors.teal[700]),
                   onPressed: () {
                     Navigator.pop(ctx);
-                    openManualPos(c, customMargin: min(cap, max(1.0, m * 2)));
+                    openManualPos(c, customMargin: min(cap * 0.85, max(1.0, m * 2)));
                   },
                   child: const Text('تعزيز/تكرار +',
-                      style: TextStyle(color: Colors.white, fontSize: 12)),
+                      style: const TextStyle(color: Colors.white, fontSize: 12)),
                 ),
               ),
               const SizedBox(width: 8),
@@ -972,8 +1085,10 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
           ListView(children: [
             ...pos.map((p) {
               final c = coins.firstWhere((e) => e.sym == p.sym, orElse: () => coins.first);
-              final r = p.roi(c.price);
-              final pnl = p.pnl(c.price);
+              final closeFee = p.notional * takerFeeRate;
+              final r = p.grossRoi(c.price);
+              final netR = p.netRoi(c.price, estCloseFee: closeFee);
+              final netD = p.netPnl(c.price, estCloseFee: closeFee);
               final tp1 = p.priceAtRoi(p.target * 0.4);
               final tp2 = p.priceAtRoi(p.target * 0.75);
               final tp3 = p.priceAtRoi(p.target);
@@ -986,18 +1101,22 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
                     Row(children: [
                       Expanded(
                         child: Text(
-                          '${p.sym} • ${p.side} (${p.legs} مرحلة) | هامش ${p.margin.toStringAsFixed(2)}\$',
+                          '${p.sym} • ${p.side} ${p.lev.toInt()}x (${p.legs} مرحلة) | هامش ${p.margin.toStringAsFixed(2)}\$',
                           style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
                         ),
                       ),
                       Text(
-                        '${r >= 0 ? "+" : ""}${r.toStringAsFixed(1)}% (${pnl >= 0 ? "+" : ""}${pnl.toStringAsFixed(2)}\$)',
+                        'صافي ${netR >= 0 ? "+" : ""}${netR.toStringAsFixed(1)}% (${netD >= 0 ? "+" : ""}${netD.toStringAsFixed(2)}\$)',
                         style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.bold,
-                            color: r >= 0 ? Colors.greenAccent : Colors.redAccent),
+                            color: netD >= 0 ? Colors.greenAccent : Colors.redAccent),
                       ),
                     ]),
+                    Text(
+                      'خام: ${r >= 0 ? "+" : ""}${r.toStringAsFixed(1)}% | رسوم: ${(p.feePaid + closeFee).toStringAsFixed(3)}\$ | تمويل: ${p.fundingPaid.toStringAsFixed(3)}\$',
+                      style: const TextStyle(fontSize: 10, color: Colors.white70),
+                    ),
                     Text('دخول: \$${fp(p.entry)} | حالي: \$${fp(c.price)} | ستوب (-50%): \$${fp(slP)}',
                         style: const TextStyle(fontSize: 10.5)),
                     const SizedBox(height: 4),
@@ -1034,9 +1153,9 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
             ...hist.map((h) => ListTile(
                   dense: true,
                   title: Text(
-                      '${h.sym} ${h.side} (${h.reason}) • ${h.pnl >= 0 ? "+" : ""}${h.pnl.toStringAsFixed(2)}\$'),
+                      '${h.sym} ${h.side} (${h.reason}) • صافي ${h.pnl >= 0 ? "+" : ""}${h.pnl.toStringAsFixed(2)}\$'),
                   subtitle: Text(
-                      'دخول \$${fp(h.entry)} -> خروج \$${fp(h.exit)} (${h.roi.toStringAsFixed(1)}%)'),
+                      'دخول \$${fp(h.entry)} -> خروج \$${fp(h.exit)} (${h.roi.toStringAsFixed(1)}%) | رسوم ${h.fees.toStringAsFixed(3)}\$ | تمويل ${h.funding.toStringAsFixed(3)}\$'),
                 )),
           ]),
           ListView(padding: const EdgeInsets.all(10), children: [
@@ -1046,6 +1165,10 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
             const SizedBox(height: 4),
             Text('$healthState | رابح: $wins | خاسر: $losses | سلسلة خسائر: $lossStreak',
                 style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+            const SizedBox(height: 2),
+            Text(
+                'إجمالي رسوم التداول: ${totalFeesPaid.toStringAsFixed(3)}\$ | صافي التمويل: ${totalFundingPaid.toStringAsFixed(3)}\$',
+                style: const TextStyle(fontSize: 11, color: Colors.amberAccent)),
             const SizedBox(height: 6),
             SwitchListTile(
                 title: const Text('فتح تلقائي للصفقات الخاطفة (تجنب العرضي)'),
@@ -1065,7 +1188,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
             Slider(
                 value: lev,
                 min: 5,
-                max: 100,
+                max: 50,
                 onChanged: (v) {
                   setState(() => lev = v);
                   save();
