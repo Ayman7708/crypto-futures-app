@@ -4,8 +4,6 @@ import 'dart:io';
 import 'dart:math';
 import 'package:flutter/material.dart';
 
-typedef PriceMap = Map<String, List<double>>;
-
 void main() => runApp(MaterialApp(
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(scaffoldBackgroundColor: const Color(0xFF0B0E11)),
@@ -21,14 +19,12 @@ String fp(double p) => p <= 0
             : p.toStringAsFixed(7);
 
 class Coin {
-  final String sym, name, cgId, ccId;
+  final String sym, name;
   double price, prevPrice, chg, vol, rsi, emaDiff, ai, up, fundingRate;
   String side;
-  bool scalpOk, sideRange;
+  bool scalpOk, sideRange, liveSynced;
   Coin(this.sym, this.name, this.price, this.chg, this.vol,
-      {this.cgId = '',
-      this.ccId = '',
-      this.prevPrice = 0,
+      {this.prevPrice = 0,
       this.rsi = 50,
       this.emaDiff = 0,
       this.ai = 75,
@@ -36,7 +32,8 @@ class Coin {
       this.fundingRate = 0.0001,
       this.side = 'LONG',
       this.scalpOk = false,
-      this.sideRange = false});
+      this.sideRange = false,
+      this.liveSynced = false});
   double get downProb => (100.0 - up).clamp(5.0, 95.0);
   String get dirLabel =>
       side == 'LONG' ? 'صعود ${up.toStringAsFixed(1)}%' : 'هبوط ${downProb.toStringAsFixed(1)}%';
@@ -161,51 +158,46 @@ class BotHome extends StatefulWidget {
 
 class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   final rng = Random();
-  Timer? t1, t2;
-  bool on = true, autoOpen = true, boost = true, online = false, syncing = false;
+  Timer? tPrice, tStats, tCycle;
+  bool on = true, autoOpen = true, boost = true, online = false;
+  bool syncingPrice = false, syncingStats = false;
   String tf = '15m', q = '', sortBy = 'ai', srcLabel = 'CONNECTING';
   double cap = 50, lev = 20, adapt = 0.85, recPool = 0;
   static const double takerFeeRate = 0.0005;
   static const double slippageRate = 0.0002;
   int lossStreak = 0, wins = 0, losses = 0, cycleCount = 0;
   double totalFeesPaid = 0, totalFundingPaid = 0;
-  DateTime? lastAuto, lastSync, lastSrcSwitch;
+  DateTime? lastAuto, lastSync;
 
   final coins = <Coin>[
-    Coin('BTCUSDT', 'Bitcoin', 88500, 2.5, 1e9, cgId: 'bitcoin', ccId: 'bitcoin', fundingRate: 0.0001),
-    Coin('ETHUSDT', 'Ethereum', 3120, 1.7, 7e8, cgId: 'ethereum', ccId: 'ethereum', fundingRate: 0.0001),
-    Coin('SOLUSDT', 'Solana', 145, -2.2, 5e8, cgId: 'solana', ccId: 'solana', fundingRate: 0.00015),
-    Coin('BNBUSDT', 'BNB', 612, 1.8, 4e8, cgId: 'binancecoin', ccId: 'bnb', fundingRate: 0.0001),
-    Coin('XRPUSDT', 'XRP', 1.42, -1.9, 4e8, cgId: 'ripple', ccId: 'xrp', fundingRate: 0.00012),
-    Coin('PEPEUSDT', 'Pepe', 0.000014, 5.6, 4e8, cgId: 'pepe', ccId: 'pepe', fundingRate: 0.0002),
-    Coin('DOGEUSDT', 'Dogecoin', 0.245, 3.1, 3e8, cgId: 'dogecoin', ccId: 'dogecoin', fundingRate: 0.00015),
-    Coin('SUIUSDT', 'Sui', 3.45, 4.2, 3e8, cgId: 'sui', ccId: 'sui', fundingRate: 0.00018),
-    Coin('UNIUSDT', 'Uniswap', 9.8, 2.2, 2e8, cgId: 'uniswap', ccId: 'uniswap', fundingRate: 0.0001),
-    Coin('LDOUSDT', 'Lido DAO', 1.54, -1.8, 1.5e8, cgId: 'lido-dao', ccId: 'lido-dao', fundingRate: 0.0001),
-    Coin('GRTUSDT', 'The Graph', 0.215, 2.4, 1.4e8, cgId: 'the-graph', ccId: 'the-graph', fundingRate: 0.0001),
-    Coin('KAIAUSDT', 'Kaia', 0.168, 3.3, 1.5e8, cgId: 'kaia', ccId: 'kaia', fundingRate: 0.00015),
-    Coin('SOSOUSDT', 'SoSoValue', 0.68, 4.7, 1.2e8, cgId: 'sosovalue', ccId: 'sosovalue', fundingRate: 0.00015),
-    Coin('ZROUSDT', 'LayerZero', 3.92, 2.8, 1.8e8, cgId: 'layerzero', ccId: 'layerzero', fundingRate: 0.00012),
-    Coin('AEROUSDT', 'Aerodrome', 1.18, 3.5, 1.3e8, cgId: 'aerodrome-finance', ccId: 'aerodrome-finance', fundingRate: 0.00015),
-    Coin('SENTUSDT', 'Sentient', 0.02628, 2.6, 1.1e8, cgId: 'sentient', ccId: 'sentient', fundingRate: 0.00015),
-    Coin('JASMYUSDT', 'JasmyCoin', 0.0245, -2.1, 1.6e8, cgId: 'jasmycoin', ccId: 'jasmy', fundingRate: 0.00015),
-    Coin('NEARUSDT', 'Near', 5.15, 2.7, 2e8, cgId: 'near', ccId: 'near-protocol', fundingRate: 0.0001),
-    Coin('APTUSDT', 'Aptos', 9.85, 2.0, 1.9e8, cgId: 'aptos', ccId: 'aptos', fundingRate: 0.0001),
-    Coin('LINKUSDT', 'Chainlink', 18.9, 2.1, 2.2e8, cgId: 'chainlink', ccId: 'chainlink', fundingRate: 0.0001),
+    Coin('BTCUSDT', 'Bitcoin', 0, 0, 0),
+    Coin('ETHUSDT', 'Ethereum', 0, 0, 0),
+    Coin('SOLUSDT', 'Solana', 0, 0, 0),
+    Coin('BNBUSDT', 'BNB', 0, 0, 0),
+    Coin('XRPUSDT', 'XRP', 0, 0, 0),
+    Coin('1000PEPEUSDT', 'Pepe (1000)', 0, 0, 0),
+    Coin('DOGEUSDT', 'Dogecoin', 0, 0, 0),
+    Coin('SUIUSDT', 'Sui', 0, 0, 0),
+    Coin('UNIUSDT', 'Uniswap', 0, 0, 0),
+    Coin('LDOUSDT', 'Lido DAO', 0, 0, 0),
+    Coin('GRTUSDT', 'The Graph', 0, 0, 0),
+    Coin('KAIAUSDT', 'Kaia', 0, 0, 0),
+    Coin('ZROUSDT', 'LayerZero', 0, 0, 0),
+    Coin('AEROUSDT', 'Aerodrome', 0, 0, 0),
+    Coin('JASMYUSDT', 'JasmyCoin', 0, 0, 0),
+    Coin('NEARUSDT', 'Near', 0, 0, 0),
+    Coin('APTUSDT', 'Aptos', 0, 0, 0),
+    Coin('LINKUSDT', 'Chainlink', 0, 0, 0),
+    Coin('AVAXUSDT', 'Avalanche', 0, 0, 0),
+    Coin('ADAUSDT', 'Cardano', 0, 0, 0),
   ];
   final pos = <Pos>[];
   final hist = <Hist>[];
   final notes = <String>[
-    'بدء البوت برأس مال 50\$ | مزامنة مباشرة كل ثانية مع حساب رسوم التداول والتمويل.'
+    'مزامنة مباشرة للأسعار الحقيقية من عقود الفيوتشرز كل ثانية.'
   ];
 
   File get _f => File('${Directory.systemTemp.path}/ayman_crypto_state_fixed.json');
-
-  List<File> get _legacyFiles => [
-        File('${Directory.systemTemp.path}/acp_pro_v8.json'),
-        File('${Directory.systemTemp.path}/acp_pro_v7.json'),
-        File('${Directory.systemTemp.path}/acp_pro_v6.json'),
-      ];
 
   String get adaptState => adapt < 0.7 ? 'متحفظ' : (adapt > 1.05 ? 'نشط' : 'متوازن');
   String get healthState => recPool > 0.01
@@ -260,19 +252,8 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
 
   Future<void> load() async {
     try {
-      File? sourceFile;
-      if (await _f.exists()) {
-        sourceFile = _f;
-      } else {
-        for (final lf in _legacyFiles) {
-          if (await lf.exists()) {
-            sourceFile = lf;
-            break;
-          }
-        }
-      }
-      if (sourceFile == null) return;
-      final d = jsonDecode(await sourceFile.readAsString());
+      if (!await _f.exists()) return;
+      final d = jsonDecode(await _f.readAsString());
       if (d is! Map || !mounted) return;
       setState(() {
         on = d['on'] != false;
@@ -303,13 +284,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
             ..clear()
             ..addAll((d['notes'] as List).map((e) => '$e'));
         }
-        for (final c in coins) {
-          calc(c);
-        }
       });
-      if (sourceFile.path != _f.path) {
-        await save();
-      }
     } catch (_) {}
   }
 
@@ -327,12 +302,13 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
       hist.clear();
       notes
         ..clear()
-        ..add('🔄 تصفير آمن: جلسة جديدة برأس مال 50\$ مع مزامنة مباشرة كل ثانية.');
+        ..add('🔄 تصفير آمن: جلسة جديدة برأس مال 50\$ بأسعار فيوتشرز حقيقية.');
     });
     save();
   }
 
   void calc(Coin c) {
+    if (c.price <= 0) return;
     if (c.prevPrice <= 0) c.prevPrice = c.price;
     final w = _tfWeight(tf);
     final hiW = _tfWeight(_nextTf(tf));
@@ -346,8 +322,6 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     );
     c.rsi = double.parse((50 + c.chg * 2.2 * w + c.emaDiff * 0.35).clamp(18, 82).toStringAsFixed(1));
     c.side = c.up >= 52 ? 'LONG' : (c.up <= 48 ? 'SHORT' : (c.chg >= 0 ? 'LONG' : 'SHORT'));
-    c.fundingRate =
-        double.parse((0.0001 + (c.chg.abs() * 0.00001)).clamp(0.00005, 0.0005).toStringAsFixed(6));
 
     c.sideRange = c.chg.abs() < 0.8 && tickMove.abs() < 0.04;
 
@@ -365,191 +339,172 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
           .toStringAsFixed(1),
     );
 
-    c.scalpOk = !c.sideRange && c.vol >= 2e7 && c.ai >= 64;
+    c.scalpOk = c.liveSynced && c.price > 0 && !c.sideRange && c.vol >= 1e7 && c.ai >= 64;
   }
 
-  // مصدر مباشر وسريع لأسعار عقود فيوتشرز بينانس (24h ticker + markPrice/funding)
-  Future<PriceMap> _fetchBinanceFutures() async {
-    final wanted = coins.map((c) => c.sym).toSet();
-    if (wanted.isEmpty) return {};
-    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+  // جلب الأسعار الفورية كل ثانية من مصدر واحد موثوق (Binance Futures أولاً، ثم Bybit كبديل فقط)
+  Future<void> syncPricesFast() async {
+    if (syncingPrice) return;
+    syncingPrice = true;
+    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 2);
     try {
-      final tUri = Uri.parse('https://fapi.binance.com/fapi/v1/ticker/24hr');
-      final mUri = Uri.parse('https://fapi.binance.com/fapi/v1/premiumIndex');
+      Map<String, double> prices = {};
+      String activeSrc = '';
 
-      final tReq = await hc.getUrl(tUri);
-      final tRes = await tReq.close().timeout(const Duration(seconds: 3));
-      if (tRes.statusCode != 200) return {};
-      final tJson = jsonDecode(await tRes.transform(utf8.decoder).join());
-      if (tJson is! List) return {};
-
-      final fundingBySym = <String, double>{};
+      // 1. المحاولة الأساسية: Binance Futures Ticker Price (خفيف جداً وسريع بالملي ثانية)
       try {
-        final mReq = await hc.getUrl(mUri);
-        final mRes = await mReq.close().timeout(const Duration(seconds: 2));
-        if (mRes.statusCode == 200) {
-          final mJson = jsonDecode(await mRes.transform(utf8.decoder).join());
-          if (mJson is List) {
-            for (final it in mJson) {
+        final req = await hc.getUrl(Uri.parse('https://fapi.binance.com/fapi/v1/ticker/price'));
+        final res = await req.close().timeout(const Duration(seconds: 2));
+        if (res.statusCode == 200) {
+          final list = jsonDecode(await res.transform(utf8.decoder).join());
+          if (list is List) {
+            for (final it in list) {
               if (it is Map) {
                 final s = '${it['symbol'] ?? ''}'.toUpperCase();
-                final fr = double.tryParse('${it['lastFundingRate'] ?? ''}');
-                if (wanted.contains(s) && fr != null) fundingBySym[s] = fr;
+                final p = double.tryParse('${it['price'] ?? ''}') ?? 0;
+                if (p > 0) prices[s] = p;
               }
             }
+            if (prices.isNotEmpty) activeSrc = 'BINANCE-LIVE';
           }
         }
       } catch (_) {}
 
-      final PriceMap out = {};
-      for (final it in tJson) {
-        if (it is! Map) continue;
-        final s = '${it['symbol'] ?? ''}'.toUpperCase();
-        if (!wanted.contains(s)) continue;
-        final p = double.tryParse('${it['lastPrice'] ?? ''}') ?? 0;
-        final ch = double.tryParse('${it['priceChangePercent'] ?? ''}') ?? 0;
-        final v = double.tryParse('${it['quoteVolume'] ?? ''}') ?? 0;
-        final fr = fundingBySym[s] ?? 0.0001;
-        if (p > 0) out[s] = [p, ch, v, fr];
+      // 2. بديل احتياطي فقط في حال تعذر الوصول لـ Binance
+      if (prices.isEmpty) {
+        try {
+          final req = await hc.getUrl(Uri.parse('https://api.bybit.com/v5/market/tickers?category=linear'));
+          final res = await req.close().timeout(const Duration(seconds: 2));
+          if (res.statusCode == 200) {
+            final root = jsonDecode(await res.transform(utf8.decoder).join());
+            final list = root is Map && root['result'] is Map ? root['result']['list'] : null;
+            if (list is List) {
+              for (final it in list) {
+                if (it is Map) {
+                  final s = '${it['symbol'] ?? ''}'.toUpperCase();
+                  final p = double.tryParse('${it['lastPrice'] ?? ''}') ?? 0;
+                  if (p > 0) prices[s] = p;
+                }
+              }
+              if (prices.isNotEmpty) activeSrc = 'BYBIT-LIVE';
+            }
+          }
+        } catch (_) {}
       }
-      return out;
-    } catch (_) {
-      return {};
-    } finally {
-      hc.close(force: true);
-    }
-  }
 
-  // مصدر احتياطي مباشر وسريع لأسعار عقود Bybit الخطية (USDT Perpetual)
-  Future<PriceMap> _fetchBybitFutures() async {
-    final wanted = coins.map((c) => c.sym).toSet();
-    if (wanted.isEmpty) return {};
-    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 3);
-    try {
-      final uri = Uri.parse('https://api.bybit.com/v5/market/tickers?category=linear');
-      final req = await hc.getUrl(uri);
-      final res = await req.close().timeout(const Duration(seconds: 3));
-      if (res.statusCode != 200) return {};
-      final root = jsonDecode(await res.transform(utf8.decoder).join());
-      final list = root is Map && root['result'] is Map ? root['result']['list'] : null;
-      if (list is! List) return {};
-
-      final PriceMap out = {};
-      for (final it in list) {
-        if (it is! Map) continue;
-        final s = '${it['symbol'] ?? ''}'.toUpperCase();
-        if (!wanted.contains(s)) continue;
-        final p = double.tryParse('${it['lastPrice'] ?? ''}') ?? 0;
-        final chPct = (double.tryParse('${it['price24hPcnt'] ?? ''}') ?? 0) * 100.0;
-        final v = double.tryParse('${it['turnover24h'] ?? ''}') ?? 0;
-        final fr = double.tryParse('${it['fundingRate'] ?? ''}') ?? 0.0001;
-        if (p > 0) out[s] = [p, chPct, v, fr];
-      }
-      return out;
-    } catch (_) {
-      return {};
-    } finally {
-      hc.close(force: true);
-    }
-  }
-
-  // مصدر إضافي سريع CryptoCompare
-  Future<PriceMap> _fetchCryptoCompare() async {
-    final syms = coins.map((c) => c.sym.replaceAll('USDT', '')).toSet().join(',');
-    if (syms.isEmpty) return {};
-    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 3);
-    try {
-      final uri =
-          Uri.parse('https://min-api.cryptocompare.com/data/pricemultifull?fsyms=$syms&tsyms=USD');
-      final req = await hc.getUrl(uri);
-      final res = await req.close().timeout(const Duration(seconds: 3));
-      if (res.statusCode != 200) return {};
-      final root = jsonDecode(await res.transform(utf8.decoder).join());
-      final raw = root is Map ? root['RAW'] : null;
-      if (raw is! Map) return {};
-      final PriceMap out = {};
-      for (final c in coins) {
-        final base = c.sym.replaceAll('USDT', '');
-        final usd = raw[base] is Map ? (raw[base] as Map)['USD'] : null;
-        if (usd is Map) {
-          final p = (usd['PRICE'] as num?)?.toDouble() ?? 0;
-          final ch = (usd['CHANGEPCT24HOUR'] as num?)?.toDouble() ?? c.chg;
-          final v = (usd['TOTALVOLUME24HTO'] as num?)?.toDouble() ?? c.vol;
-          if (p > 0) out[c.sym] = [p, ch, v, c.fundingRate];
-        }
-      }
-      return out;
-    } catch (_) {
-      return {};
-    } finally {
-      hc.close(force: true);
-    }
-  }
-
-  Future<void> syncMarket() async {
-    if (syncing) return;
-    syncing = true;
-    try {
-      final results =
-          await Future.wait([_fetchBinanceFutures(), _fetchBybitFutures(), _fetchCryptoCompare()]);
-      final maps = results.where((m) => m.isNotEmpty).toList();
       if (!mounted) return;
-
-      if (maps.isNotEmpty) {
-        final tag = maps.length > 1
-            ? 'LIVE-1S-MULTI'
-            : (results[0].isNotEmpty ? 'LIVE-1S-BIN' : (results[1].isNotEmpty ? 'LIVE-1S-BYB' : 'LIVE-1S-CR'));
-        final switched = srcLabel != tag;
+      if (prices.isNotEmpty) {
         setState(() {
           for (final c in coins) {
-            final valsP = <double>[];
-            final valsC = <double>[];
-            final valsF = <double>[];
-            double maxV = c.vol;
-            for (final m in maps) {
-              final d = m[c.sym];
-              if (d != null && d[0] > 0) {
-                valsP.add(d[0]);
-                valsC.add(d[1]);
-                maxV = max(maxV, d[2]);
-                if (d.length > 3) valsF.add(d[3]);
-              }
-            }
-            if (valsP.isNotEmpty) {
-              final rawP = valsP.reduce((a, b) => a + b) / valsP.length;
-              final ch = valsC.reduce((a, b) => a + b) / valsC.length;
-              final jumpPct = c.price > 0 ? ((rawP - c.price).abs() / c.price) * 100 : 0.0;
-              double safeP = rawP;
-              if (c.price > 0 && jumpPct > 8.0) {
-                safeP = c.price * (1 + (rawP > c.price ? 0.03 : -0.03));
-              } else if (switched && jumpPct > 1.5 && pos.any((p) => p.sym == c.sym)) {
-                safeP = c.price * 0.7 + rawP * 0.3;
-              }
-              c.prevPrice = c.price;
-              c.price = safeP;
-              c.chg = ch;
-              c.vol = maxV;
-              if (valsF.isNotEmpty) {
-                c.fundingRate = valsF.reduce((a, b) => a + b) / valsF.length;
-              }
+            final exactP = prices[c.sym];
+            if (exactP != null && exactP > 0) {
+              c.prevPrice = c.price > 0 ? c.price : exactP;
+              c.price = exactP; // السعر الحقيقي المطابق للمنصة 100% بدون أي تعديل
+              c.liveSynced = true;
               calc(c);
             }
           }
           online = true;
-          srcLabel = tag;
+          srcLabel = activeSrc;
           lastSync = DateTime.now();
-          if (switched) lastSrcSwitch = DateTime.now();
         });
       } else {
-        final switched = srcLabel != 'OFFLINE';
         setState(() {
           online = false;
-          srcLabel = 'OFFLINE';
-          if (switched) lastSrcSwitch = DateTime.now();
+          srcLabel = 'NO-FEED';
         });
       }
     } finally {
-      syncing = false;
+      hc.close(force: true);
+      syncingPrice = false;
+    }
+  }
+
+  // جلب بيانات الـ 24 ساعة والسيولة ومعدل التمويل الحقيقي كل 5 ثوانٍ
+  Future<void> syncStats() async {
+    if (syncingStats) return;
+    syncingStats = true;
+    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+    try {
+      final wanted = coins.map((c) => c.sym).toSet();
+      bool updated = false;
+
+      try {
+        final tReq = await hc.getUrl(Uri.parse('https://fapi.binance.com/fapi/v1/ticker/24hr'));
+        final tRes = await tReq.close().timeout(const Duration(seconds: 4));
+        if (tRes.statusCode == 200) {
+          final tJson = jsonDecode(await tRes.transform(utf8.decoder).join());
+          if (tJson is List && mounted) {
+            setState(() {
+              for (final it in tJson) {
+                if (it is Map) {
+                  final s = '${it['symbol'] ?? ''}'.toUpperCase();
+                  if (!wanted.contains(s)) continue;
+                  final c = coins.firstWhere((e) => e.sym == s);
+                  final lastP = double.tryParse('${it['lastPrice'] ?? ''}') ?? 0;
+                  if (lastP > 0 && c.price <= 0) c.price = lastP;
+                  c.chg = double.tryParse('${it['priceChangePercent'] ?? ''}') ?? c.chg;
+                  c.vol = double.tryParse('${it['quoteVolume'] ?? ''}') ?? c.vol;
+                  c.liveSynced = true;
+                  calc(c);
+                }
+              }
+            });
+            updated = true;
+          }
+        }
+
+        final mReq = await hc.getUrl(Uri.parse('https://fapi.binance.com/fapi/v1/premiumIndex'));
+        final mRes = await mReq.close().timeout(const Duration(seconds: 3));
+        if (mRes.statusCode == 200) {
+          final mJson = jsonDecode(await mRes.transform(utf8.decoder).join());
+          if (mJson is List && mounted) {
+            setState(() {
+              for (final it in mJson) {
+                if (it is Map) {
+                  final s = '${it['symbol'] ?? ''}'.toUpperCase();
+                  if (!wanted.contains(s)) continue;
+                  final c = coins.firstWhere((e) => e.sym == s);
+                  final fr = double.tryParse('${it['lastFundingRate'] ?? ''}');
+                  if (fr != null) c.fundingRate = fr;
+                }
+              }
+            });
+          }
+        }
+      } catch (_) {}
+
+      if (!updated) {
+        try {
+          final req = await hc.getUrl(Uri.parse('https://api.bybit.com/v5/market/tickers?category=linear'));
+          final res = await req.close().timeout(const Duration(seconds: 4));
+          if (res.statusCode == 200) {
+            final root = jsonDecode(await res.transform(utf8.decoder).join());
+            final list = root is Map && root['result'] is Map ? root['result']['list'] : null;
+            if (list is List && mounted) {
+              setState(() {
+                for (final it in list) {
+                  if (it is Map) {
+                    final s = '${it['symbol'] ?? ''}'.toUpperCase();
+                    if (!wanted.contains(s)) continue;
+                    final c = coins.firstWhere((e) => e.sym == s);
+                    final lastP = double.tryParse('${it['lastPrice'] ?? ''}') ?? 0;
+                    if (lastP > 0 && c.price <= 0) c.price = lastP;
+                    c.chg = (double.tryParse('${it['price24hPcnt'] ?? ''}') ?? 0) * 100.0;
+                    c.vol = double.tryParse('${it['turnover24h'] ?? ''}') ?? c.vol;
+                    c.fundingRate = double.tryParse('${it['fundingRate'] ?? ''}') ?? c.fundingRate;
+                    c.liveSynced = true;
+                    calc(c);
+                  }
+                }
+              });
+            }
+          }
+        } catch (_) {}
+      }
+    } finally {
+      hc.close(force: true);
+      syncingStats = false;
     }
   }
 
@@ -565,7 +520,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   }
 
   void openManualPos(Coin c, {double? customMargin}) {
-    if (c.price <= 0) return;
+    if (!c.liveSynced || c.price <= 0) return;
     final m = (customMargin ?? _nextStageMargin(null, c)).clamp(0.5, cap);
     final openFee = m * lev * takerFeeRate;
     if (cap < m + openFee || m < 0.5) return;
@@ -603,7 +558,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   }
 
   void openAutoPos(Coin c) {
-    if (!hasFreshFeed || c.price <= 0 || cap < 1.0) return;
+    if (!hasFreshFeed || !c.liveSynced || c.price <= 0 || cap < 1.0) return;
     final idx = pos.indexWhere((p) => p.sym == c.sym && p.side == c.side);
     final existing = idx >= 0 ? pos[idx] : null;
     if (existing != null && existing.legs >= 3) return;
@@ -664,6 +619,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
 
   void closePos(Pos p, String reason) {
     final c = coins.firstWhere((e) => e.sym == p.sym, orElse: () => coins.first);
+    if (c.price <= 0) return;
     final exP = _execPrice(c.price, p.side, isEntry: false);
     final closeFee = p.notional * takerFeeRate;
     final totalPosFees = p.feePaid + closeFee;
@@ -728,14 +684,9 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     cycleCount += 1;
     final now = DateTime.now();
     final feedLive = hasFreshFeed;
-    final inSwitchGrace = lastSrcSwitch != null && now.difference(lastSrcSwitch!).inSeconds < 6;
     final applyFunding = (cycleCount % 60 == 0);
 
     setState(() {
-      for (final c in coins) {
-        calc(c);
-      }
-
       if (applyFunding && feedLive) {
         for (final p in pos) {
           final c = coins.firstWhere((e) => e.sym == p.sym, orElse: () => coins.first);
@@ -747,11 +698,11 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         }
       }
 
-      // تقييم إغلاق الصفقات فقط عندما تكون الأسعار حية وغير مقطوعة
-      if (feedLive && !inSwitchGrace) {
+      if (feedLive) {
         final toClose = <MapEntry<Pos, String>>[];
         for (final p in pos) {
           final c = coins.firstWhere((e) => e.sym == p.sym, orElse: () => coins.first);
+          if (!c.liveSynced || c.price <= 0) continue;
           final closeFee = p.notional * takerFeeRate;
           final r = p.grossRoi(c.price);
           final netR = p.netRoi(c.price, estCloseFee: closeFee);
@@ -803,7 +754,6 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         }
       }
 
-      // فتح تلقائي فقط عند وجود تغذية سعرية حية ومحدّثة خلال آخر 5 ثوانٍ
       final maxAutoOpen = cap < 15 ? 3 : 5;
       final minCapReserve = cap < 10 ? 1.0 : 4.0;
       if (feedLive &&
@@ -823,6 +773,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   }
 
   void showEntrySheet(Coin c) {
+    if (!c.liveSynced || c.price <= 0) return;
     final t1 = 75.0;
     final t2 = 140.0;
     final t3 = (lossStreak >= 2 || recPool > 0) ? 250.0 : 200.0;
@@ -846,7 +797,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
               style: const TextStyle(fontSize: 11),
             ),
             const SizedBox(height: 8),
-            Text('سعر الدخول الحالي: \$${fp(c.price)}'),
+            Text('السعر المباشر الآن: \$${fp(c.price)}'),
             Text(
                 'TP1 (+${t1.toInt()}%): \$${fp(c.price * (1 + (c.side == 'LONG' ? 1 : -1) * (t1 / 100) / max(1, lev)))}',
                 style: const TextStyle(color: Colors.greenAccent)),
@@ -900,27 +851,29 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    for (final c in coins) {
-      calc(c);
-    }
-    load().then((_) {
-      syncMarket();
+    load().then((_) async {
+      await syncStats();
+      await syncPricesFast();
       cycle();
     });
-    // مزامنة مباشرة كل ثانية واحدة مع السوق
-    t1 = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (on) syncMarket();
+    // جلب الأسعار الفورية كل ثانية واحدة بدقة
+    tPrice = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (on) syncPricesFast();
     });
-    // دورة تحليل ومتابعة الصفقات كل ثانية واحدة
-    t2 = Timer.periodic(const Duration(seconds: 1), (_) => cycle());
+    // تحديث بيانات السيولة والتغير والتمويل كل 5 ثوانٍ
+    tStats = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (on) syncStats();
+    });
+    tCycle = Timer.periodic(const Duration(seconds: 1), (_) => cycle());
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState s) {
     save();
     if (s == AppLifecycleState.resumed) {
-      load().then((_) {
-        syncMarket();
+      load().then((_) async {
+        await syncStats();
+        await syncPricesFast();
         cycle();
       });
     }
@@ -930,13 +883,15 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   void dispose() {
     save();
     WidgetsBinding.instance.removeObserver(this);
-    t1?.cancel();
-    t2?.cancel();
+    tPrice?.cancel();
+    tStats?.cancel();
+    tCycle?.cancel();
     super.dispose();
   }
 
   Widget _coinTile(Coin c, {bool showBadge = true}) {
     final isLong = c.side == 'LONG';
+    final priceText = c.liveSynced && c.price > 0 ? '\$${fp(c.price)}' : 'جاري المزامنة...';
     return ListTile(
       dense: true,
       onTap: () => showEntrySheet(c),
@@ -962,7 +917,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
                   color: isLong ? Colors.greenAccent : Colors.redAccent)),
       ]),
       subtitle: Text(
-        '\$${fp(c.price)} | 24h: ${c.chg.toStringAsFixed(1)}% | Vol: ${(c.vol / 1e6).toStringAsFixed(0)}M | نجاح: ${c.ai}% | RSI: ${c.rsi}${c.sideRange ? " | عرضي" : ""}',
+        '$priceText | 24h: ${c.chg.toStringAsFixed(1)}% | Vol: ${(c.vol / 1e6).toStringAsFixed(0)}M | نجاح: ${c.ai}% | RSI: ${c.rsi}${c.sideRange ? " | عرضي" : ""}',
         style: const TextStyle(fontSize: 10.5),
       ),
     );
@@ -995,7 +950,10 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
           actions: [
             IconButton(
               icon: const Icon(Icons.refresh, size: 20),
-              onPressed: syncMarket,
+              onPressed: () {
+                syncStats();
+                syncPricesFast();
+              },
             ),
             IconButton(
               icon: Icon(Icons.smart_toy, color: autoOpen ? Colors.greenAccent : Colors.white38),
@@ -1096,10 +1054,11 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
           ListView(children: [
             ...pos.map((p) {
               final c = coins.firstWhere((e) => e.sym == p.sym, orElse: () => coins.first);
+              final curP = (c.liveSynced && c.price > 0) ? c.price : p.entry;
               final closeFee = p.notional * takerFeeRate;
-              final r = p.grossRoi(c.price);
-              final netR = p.netRoi(c.price, estCloseFee: closeFee);
-              final netD = p.netPnl(c.price, estCloseFee: closeFee);
+              final r = p.grossRoi(curP);
+              final netR = p.netRoi(curP, estCloseFee: closeFee);
+              final netD = p.netPnl(curP, estCloseFee: closeFee);
               final tp1 = p.priceAtRoi(p.target * 0.4);
               final tp2 = p.priceAtRoi(p.target * 0.75);
               final tp3 = p.priceAtRoi(p.target);
@@ -1128,7 +1087,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
                       'خام: ${r >= 0 ? "+" : ""}${r.toStringAsFixed(1)}% | رسوم: ${(p.feePaid + closeFee).toStringAsFixed(3)}\$ | تمويل: ${p.fundingPaid.toStringAsFixed(3)}\$',
                       style: const TextStyle(fontSize: 10, color: Colors.white70),
                     ),
-                    Text('دخول: \$${fp(p.entry)} | حالي: \$${fp(c.price)} | ستوب (-50%): \$${fp(slP)}',
+                    Text('دخول: \$${fp(p.entry)} | حالي: \$${fp(curP)} | ستوب (-50%): \$${fp(slP)}',
                         style: const TextStyle(fontSize: 10.5)),
                     const SizedBox(height: 4),
                     Row(children: [
