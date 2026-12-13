@@ -70,7 +70,6 @@ class Pos {
 
   double grossPnl(double cur) => (grossRoi(cur) / 100.0) * margin;
 
-  // صافي الربح أو الخسارة بعد خصم رسوم التداول والتمويل
   double netPnl(double cur, {double estCloseFee = 0}) =>
       grossPnl(cur) - feePaid - fundingPaid - estCloseFee;
 
@@ -164,11 +163,10 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   final rng = Random();
   Timer? t1, t2;
   bool on = true, autoOpen = true, boost = true, online = false, syncing = false;
-  String tf = '15m', q = '', sortBy = 'ai', srcLabel = 'SIM';
-  // افتراضياً رافعة 20x واقعية ورسوم تداول 0.05% (Taker) + رسوم تمويل دورية
+  String tf = '15m', q = '', sortBy = 'ai', srcLabel = 'CONNECTING';
   double cap = 50, lev = 20, adapt = 0.85, recPool = 0;
-  static const double takerFeeRate = 0.0005; // 0.05% لكل جانب (فتح / إغلاق)
-  static const double slippageRate = 0.0003; // 0.03% انزلاق سعري تقديري
+  static const double takerFeeRate = 0.0005;
+  static const double slippageRate = 0.0002;
   int lossStreak = 0, wins = 0, losses = 0, cycleCount = 0;
   double totalFeesPaid = 0, totalFundingPaid = 0;
   DateTime? lastAuto, lastSync, lastSrcSwitch;
@@ -198,7 +196,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   final pos = <Pos>[];
   final hist = <Hist>[];
   final notes = <String>[
-    'بدء البوت برأس مال 50\$ | حساب رسوم التداول والتمويل والانزلاق السعري بواقعية.'
+    'بدء البوت برأس مال 50\$ | مزامنة مباشرة كل ثانية مع حساب رسوم التداول والتمويل.'
   ];
 
   File get _f => File('${Directory.systemTemp.path}/ayman_crypto_state_fixed.json');
@@ -214,6 +212,9 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
       ? 'وضع تعويض خسائر (${recPool.toStringAsFixed(2)}\$)'
       : 'وضع تثبيت وتنمية الأرباح';
 
+  bool get hasFreshFeed =>
+      online && lastSync != null && DateTime.now().difference(lastSync!).inSeconds <= 5;
+
   double _tfWeight(String frame) =>
       const {'1m': 1.22, '5m': 1.12, '15m': 1.0, '30m': 0.92, '60m': 0.85}[frame] ?? 1.0;
 
@@ -225,8 +226,6 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
 
   double _execPrice(double marketPrice, String side, {required bool isEntry}) {
     if (marketPrice <= 0) return marketPrice;
-    // في الدخول: LONG يشتري بسعر أعلى قليلاً، SHORT يبيع بسعر أقل قليلاً
-    // في الخروج: LONG يبيع بسعر أقل قليلاً، SHORT يشتري بسعر أعلى قليلاً
     final adverse = isEntry
         ? (side == 'LONG' ? (1 + slippageRate) : (1 - slippageRate))
         : (side == 'LONG' ? (1 - slippageRate) : (1 + slippageRate));
@@ -328,7 +327,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
       hist.clear();
       notes
         ..clear()
-        ..add('🔄 تصفير آمن: جلسة جديدة برأس مال 50\$ مع حساب رسوم التداول والتمويل.');
+        ..add('🔄 تصفير آمن: جلسة جديدة برأس مال 50\$ مع مزامنة مباشرة كل ثانية.');
     });
     save();
   }
@@ -347,7 +346,8 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     );
     c.rsi = double.parse((50 + c.chg * 2.2 * w + c.emaDiff * 0.35).clamp(18, 82).toStringAsFixed(1));
     c.side = c.up >= 52 ? 'LONG' : (c.up <= 48 ? 'SHORT' : (c.chg >= 0 ? 'LONG' : 'SHORT'));
-    c.fundingRate = double.parse((0.0001 + (c.chg.abs() * 0.00001)).clamp(0.00005, 0.0005).toStringAsFixed(6));
+    c.fundingRate =
+        double.parse((0.0001 + (c.chg.abs() * 0.00001)).clamp(0.00005, 0.0005).toStringAsFixed(6));
 
     c.sideRange = c.chg.abs() < 0.8 && tickMove.abs() < 0.04;
 
@@ -368,27 +368,49 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     c.scalpOk = !c.sideRange && c.vol >= 2e7 && c.ai >= 64;
   }
 
-  Future<PriceMap> _fetchCoinGecko() async {
-    final ids = coins.map((c) => c.cgId).where((e) => e.isNotEmpty).toSet().join(',');
-    if (ids.isEmpty) return {};
-    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+  // مصدر مباشر وسريع لأسعار عقود فيوتشرز بينانس (24h ticker + markPrice/funding)
+  Future<PriceMap> _fetchBinanceFutures() async {
+    final wanted = coins.map((c) => c.sym).toSet();
+    if (wanted.isEmpty) return {};
+    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 3);
     try {
-      final uri = Uri.parse(
-          'https://api.coingecko.com/api/v3/simple/price?ids=$ids&vs_currencies=usd&include_24hr_change=true&include_24hr_vol=true');
-      final req = await hc.getUrl(uri);
-      final res = await req.close().timeout(const Duration(seconds: 7));
-      if (res.statusCode != 200) return {};
-      final data = jsonDecode(await res.transform(utf8.decoder).join());
-      if (data is! Map) return {};
-      final PriceMap out = {};
-      for (final c in coins) {
-        final item = data[c.cgId];
-        if (item is Map) {
-          final p = (item['usd'] as num?)?.toDouble() ?? 0;
-          final ch = (item['usd_24h_change'] as num?)?.toDouble() ?? c.chg;
-          final v = (item['usd_24h_vol'] as num?)?.toDouble() ?? c.vol;
-          if (p > 0) out[c.sym] = [p, ch, v];
+      final tUri = Uri.parse('https://fapi.binance.com/fapi/v1/ticker/24hr');
+      final mUri = Uri.parse('https://fapi.binance.com/fapi/v1/premiumIndex');
+
+      final tReq = await hc.getUrl(tUri);
+      final tRes = await tReq.close().timeout(const Duration(seconds: 3));
+      if (tRes.statusCode != 200) return {};
+      final tJson = jsonDecode(await tRes.transform(utf8.decoder).join());
+      if (tJson is! List) return {};
+
+      final fundingBySym = <String, double>{};
+      try {
+        final mReq = await hc.getUrl(mUri);
+        final mRes = await mReq.close().timeout(const Duration(seconds: 2));
+        if (mRes.statusCode == 200) {
+          final mJson = jsonDecode(await mRes.transform(utf8.decoder).join());
+          if (mJson is List) {
+            for (final it in mJson) {
+              if (it is Map) {
+                final s = '${it['symbol'] ?? ''}'.toUpperCase();
+                final fr = double.tryParse('${it['lastFundingRate'] ?? ''}');
+                if (wanted.contains(s) && fr != null) fundingBySym[s] = fr;
+              }
+            }
+          }
         }
+      } catch (_) {}
+
+      final PriceMap out = {};
+      for (final it in tJson) {
+        if (it is! Map) continue;
+        final s = '${it['symbol'] ?? ''}'.toUpperCase();
+        if (!wanted.contains(s)) continue;
+        final p = double.tryParse('${it['lastPrice'] ?? ''}') ?? 0;
+        final ch = double.tryParse('${it['priceChangePercent'] ?? ''}') ?? 0;
+        final v = double.tryParse('${it['quoteVolume'] ?? ''}') ?? 0;
+        final fr = fundingBySym[s] ?? 0.0001;
+        if (p > 0) out[s] = [p, ch, v, fr];
       }
       return out;
     } catch (_) {
@@ -398,43 +420,30 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     }
   }
 
-  Future<PriceMap> _fetchCoinCap() async {
-    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+  // مصدر احتياطي مباشر وسريع لأسعار عقود Bybit الخطية (USDT Perpetual)
+  Future<PriceMap> _fetchBybitFutures() async {
+    final wanted = coins.map((c) => c.sym).toSet();
+    if (wanted.isEmpty) return {};
+    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 3);
     try {
-      final uri = Uri.parse('https://api.coincap.io/v2/assets?limit=150');
+      final uri = Uri.parse('https://api.bybit.com/v5/market/tickers?category=linear');
       final req = await hc.getUrl(uri);
-      final res = await req.close().timeout(const Duration(seconds: 7));
+      final res = await req.close().timeout(const Duration(seconds: 3));
       if (res.statusCode != 200) return {};
       final root = jsonDecode(await res.transform(utf8.decoder).join());
-      final arr = root is Map ? root['data'] : null;
-      if (arr is! List) return {};
-
-      final PriceMap byId = {};
-      final extra = <Coin>[];
-      for (final it in arr) {
-        if (it is! Map) continue;
-        final id = '${it['id'] ?? ''}';
-        final sym = '${it['symbol'] ?? ''}'.toUpperCase();
-        final p = double.tryParse('${it['priceUsd'] ?? ''}') ?? 0;
-        final ch = double.tryParse('${it['changePercent24Hr'] ?? ''}') ?? 0;
-        final v = double.tryParse('${it['volumeUsd24Hr'] ?? ''}') ?? 0;
-        if (p <= 0 || sym.isEmpty) continue;
-        byId[id] = [p, ch, v];
-        final pair = '${sym}USDT';
-        final exists = coins.any((c) => c.sym == pair || c.ccId == id);
-        if (!exists && v >= 2.5e7 && coins.length + extra.length < 120) {
-          extra.add(Coin(pair, '${it['name'] ?? sym}', p, ch, v, ccId: id, prevPrice: p));
-        }
-      }
+      final list = root is Map && root['result'] is Map ? root['result']['list'] : null;
+      if (list is! List) return {};
 
       final PriceMap out = {};
-      for (final c in coins) {
-        if (c.ccId.isNotEmpty && byId[c.ccId] != null) {
-          out[c.sym] = byId[c.ccId]!;
-        }
-      }
-      if (extra.isNotEmpty && mounted) {
-        setState(() => coins.addAll(extra));
+      for (final it in list) {
+        if (it is! Map) continue;
+        final s = '${it['symbol'] ?? ''}'.toUpperCase();
+        if (!wanted.contains(s)) continue;
+        final p = double.tryParse('${it['lastPrice'] ?? ''}') ?? 0;
+        final chPct = (double.tryParse('${it['price24hPcnt'] ?? ''}') ?? 0) * 100.0;
+        final v = double.tryParse('${it['turnover24h'] ?? ''}') ?? 0;
+        final fr = double.tryParse('${it['fundingRate'] ?? ''}') ?? 0.0001;
+        if (p > 0) out[s] = [p, chPct, v, fr];
       }
       return out;
     } catch (_) {
@@ -444,15 +453,16 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     }
   }
 
+  // مصدر إضافي سريع CryptoCompare
   Future<PriceMap> _fetchCryptoCompare() async {
     final syms = coins.map((c) => c.sym.replaceAll('USDT', '')).toSet().join(',');
     if (syms.isEmpty) return {};
-    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 3);
     try {
       final uri =
           Uri.parse('https://min-api.cryptocompare.com/data/pricemultifull?fsyms=$syms&tsyms=USD');
       final req = await hc.getUrl(uri);
-      final res = await req.close().timeout(const Duration(seconds: 7));
+      final res = await req.close().timeout(const Duration(seconds: 3));
       if (res.statusCode != 200) return {};
       final root = jsonDecode(await res.transform(utf8.decoder).join());
       final raw = root is Map ? root['RAW'] : null;
@@ -465,7 +475,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
           final p = (usd['PRICE'] as num?)?.toDouble() ?? 0;
           final ch = (usd['CHANGEPCT24HOUR'] as num?)?.toDouble() ?? c.chg;
           final v = (usd['TOTALVOLUME24HTO'] as num?)?.toDouble() ?? c.vol;
-          if (p > 0) out[c.sym] = [p, ch, v];
+          if (p > 0) out[c.sym] = [p, ch, v, c.fundingRate];
         }
       }
       return out;
@@ -480,19 +490,21 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     if (syncing) return;
     syncing = true;
     try {
-      final results = await Future.wait([_fetchCoinGecko(), _fetchCoinCap(), _fetchCryptoCompare()]);
+      final results =
+          await Future.wait([_fetchBinanceFutures(), _fetchBybitFutures(), _fetchCryptoCompare()]);
       final maps = results.where((m) => m.isNotEmpty).toList();
       if (!mounted) return;
 
       if (maps.isNotEmpty) {
         final tag = maps.length > 1
-            ? 'LIVE-MULTI'
-            : (results[0].isNotEmpty ? 'LIVE-CG' : (results[1].isNotEmpty ? 'LIVE-CC' : 'LIVE-CR'));
+            ? 'LIVE-1S-MULTI'
+            : (results[0].isNotEmpty ? 'LIVE-1S-BIN' : (results[1].isNotEmpty ? 'LIVE-1S-BYB' : 'LIVE-1S-CR'));
         final switched = srcLabel != tag;
         setState(() {
           for (final c in coins) {
             final valsP = <double>[];
             final valsC = <double>[];
+            final valsF = <double>[];
             double maxV = c.vol;
             for (final m in maps) {
               final d = m[c.sym];
@@ -500,13 +512,13 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
                 valsP.add(d[0]);
                 valsC.add(d[1]);
                 maxV = max(maxV, d[2]);
+                if (d.length > 3) valsF.add(d[3]);
               }
             }
             if (valsP.isNotEmpty) {
               final rawP = valsP.reduce((a, b) => a + b) / valsP.length;
               final ch = valsC.reduce((a, b) => a + b) / valsC.length;
               final jumpPct = c.price > 0 ? ((rawP - c.price).abs() / c.price) * 100 : 0.0;
-              // منع قفزات الأسعار غير المنطقية التي تخلق أرباحاً وهمية 10000%+
               double safeP = rawP;
               if (c.price > 0 && jumpPct > 8.0) {
                 safeP = c.price * (1 + (rawP > c.price ? 0.03 : -0.03));
@@ -517,6 +529,9 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
               c.price = safeP;
               c.chg = ch;
               c.vol = maxV;
+              if (valsF.isNotEmpty) {
+                c.fundingRate = valsF.reduce((a, b) => a + b) / valsF.length;
+              }
               calc(c);
             }
           }
@@ -588,7 +603,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   }
 
   void openAutoPos(Coin c) {
-    if (c.price <= 0 || cap < 1.0) return;
+    if (!hasFreshFeed || c.price <= 0 || cap < 1.0) return;
     final idx = pos.indexWhere((p) => p.sym == c.sym && p.side == c.side);
     final existing = idx >= 0 ? pos[idx] : null;
     if (existing != null && existing.legs >= 3) return;
@@ -712,27 +727,18 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     if (!on || !mounted) return;
     cycleCount += 1;
     final now = DateTime.now();
-    final inSwitchGrace = lastSrcSwitch != null && now.difference(lastSrcSwitch!).inSeconds < 8;
-    // خصم رسوم التمويل الدورية كل 30 دورة (حوالي دقيقة واحدة للمحاكاة السريعة)
-    final applyFunding = (cycleCount % 30 == 0);
+    final feedLive = hasFreshFeed;
+    final inSwitchGrace = lastSrcSwitch != null && now.difference(lastSrcSwitch!).inSeconds < 6;
+    final applyFunding = (cycleCount % 60 == 0);
 
     setState(() {
       for (final c in coins) {
-        if (c.price <= 0) continue;
-        if (!online) {
-          c.prevPrice = c.price;
-          final dir = c.side == 'LONG' ? 1.0 : -1.0;
-          final wave = dir * (0.0008 + rng.nextDouble() * 0.0018);
-          final noise = (rng.nextDouble() - 0.5) * 0.0015;
-          c.price = max(1e-8, c.price * (1 + wave + noise));
-        }
         calc(c);
       }
 
-      if (applyFunding) {
+      if (applyFunding && feedLive) {
         for (final p in pos) {
           final c = coins.firstWhere((e) => e.sym == p.sym, orElse: () => coins.first);
-          // LONG يدفع التمويل عند موجبية المعدل، SHORT يدفع عند سالبيته
           final dirMult = p.side == 'LONG' ? 1.0 : -1.0;
           final fCost = p.notional * c.fundingRate * dirMult;
           p.fundingPaid += fCost;
@@ -741,7 +747,8 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         }
       }
 
-      if (!inSwitchGrace) {
+      // تقييم إغلاق الصفقات فقط عندما تكون الأسعار حية وغير مقطوعة
+      if (feedLive && !inSwitchGrace) {
         final toClose = <MapEntry<Pos, String>>[];
         for (final p in pos) {
           final c = coins.firstWhere((e) => e.sym == p.sym, orElse: () => coins.first);
@@ -796,9 +803,11 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         }
       }
 
+      // فتح تلقائي فقط عند وجود تغذية سعرية حية ومحدّثة خلال آخر 5 ثوانٍ
       final maxAutoOpen = cap < 15 ? 3 : 5;
       final minCapReserve = cap < 10 ? 1.0 : 4.0;
-      if (autoOpen &&
+      if (feedLive &&
+          autoOpen &&
           pos.length < maxAutoOpen &&
           cap > minCapReserve &&
           (lastAuto == null || now.difference(lastAuto!).inSeconds >= 6)) {
@@ -898,10 +907,12 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
       syncMarket();
       cycle();
     });
-    t1 = Timer.periodic(const Duration(seconds: 8), (_) {
+    // مزامنة مباشرة كل ثانية واحدة مع السوق
+    t1 = Timer.periodic(const Duration(seconds: 1), (_) {
       if (on) syncMarket();
     });
-    t2 = Timer.periodic(const Duration(seconds: 2), (_) => cycle());
+    // دورة تحليل ومتابعة الصفقات كل ثانية واحدة
+    t2 = Timer.periodic(const Duration(seconds: 1), (_) => cycle());
   }
 
   @override
@@ -978,7 +989,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
       child: Scaffold(
         appBar: AppBar(
           title: Text(
-            'Ayman Crypto Pro | ${cap.toStringAsFixed(2)}\$ | $srcLabel',
+            'Ayman Crypto Pro | ${cap.toStringAsFixed(2)}\$ | ${hasFreshFeed ? srcLabel : "NO-FEED"}',
             style: const TextStyle(fontSize: 12),
           ),
           actions: [
@@ -1160,8 +1171,9 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
           ]),
           ListView(padding: const EdgeInsets.all(10), children: [
             Text(
-                'المصدر: $srcLabel${lastSync != null ? " (${lastSync!.hour.toString().padLeft(2, '0')}:${lastSync!.minute.toString().padLeft(2, '0')}:${lastSync!.second.toString().padLeft(2, '0')})" : ""}',
-                style: const TextStyle(fontSize: 11, color: Colors.tealAccent)),
+                'المصدر: ${hasFreshFeed ? srcLabel : "NO-FEED"}${lastSync != null ? " | نبض: ${lastSync!.hour.toString().padLeft(2, '0')}:${lastSync!.minute.toString().padLeft(2, '0')}:${lastSync!.second.toString().padLeft(2, '0')}" : ""}',
+                style: TextStyle(
+                    fontSize: 11, color: hasFreshFeed ? Colors.tealAccent : Colors.redAccent)),
             const SizedBox(height: 4),
             Text('$healthState | رابح: $wins | خاسر: $losses | سلسلة خسائر: $lossStreak',
                 style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
