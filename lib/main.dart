@@ -168,7 +168,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     'بدء البوت برأس مال 50\$ | ستوب -50% | هدف 200%+ يتضاعف لتعويض الستوب.'
   ];
 
-  File get _f => File('${Directory.systemTemp.path}/acp_pro_v7.json');
+  File get _f => File('${Directory.systemTemp.path}/acp_pro_v8.json');
 
   String get adaptState => adapt < 0.7 ? 'متحفظ' : (adapt > 1.05 ? 'نشط' : 'متوازن');
   String get healthState => recPool > 0.01
@@ -279,40 +279,34 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     c.rsi = double.parse((50 + c.chg * 2.2 * w + c.emaDiff * 0.35).clamp(18, 82).toStringAsFixed(1));
     c.side = c.up >= 52 ? 'LONG' : (c.up <= 48 ? 'SHORT' : (c.chg >= 0 ? 'LONG' : 'SHORT'));
 
-    c.sideRange = c.chg.abs() < 1.35 && tickMove.abs() < 0.08;
+    c.sideRange = c.chg.abs() < 0.8 && tickMove.abs() < 0.04;
 
     final hiSide = (c.chg * hiW) >= 0 ? 'LONG' : 'SHORT';
     final tfBonus = hiSide == c.side ? 5.0 : -4.0;
-    final spikePenalty = tickMove.abs() > 1.35 ? -8.0 : 0.0;
-    final rangePenalty = c.sideRange ? -10.0 : 0.0;
+    final spikePenalty = tickMove.abs() > 2.2 ? -6.0 : 0.0;
+    final rangePenalty = c.sideRange ? -8.0 : 0.0;
     final learnAdj =
-        (symWins * 1.5 - symLosses * 2.5 - (lossStreak >= 2 ? 3.0 : 0.0)).clamp(-12.0, 8.0);
+        (symWins * 1.5 - symLosses * 2.0 - (lossStreak >= 2 ? 2.0 : 0.0)).clamp(-10.0, 8.0);
     final liqBonus = min(14.0, c.vol / 1e8);
 
     c.ai = double.parse(
-      (56 + (c.up - 50).abs() * 1.35 + liqBonus + tfBonus + spikePenalty + rangePenalty + learnAdj)
-          .clamp(45, 97)
+      (58 + (c.up - 50).abs() * 1.35 + liqBonus + tfBonus + spikePenalty + rangePenalty + learnAdj)
+          .clamp(48, 97)
           .toStringAsFixed(1),
     );
 
-    final rsiOk = c.side == 'LONG' ? (c.rsi >= 48 && c.rsi <= 76) : (c.rsi <= 52 && c.rsi >= 24);
-    c.scalpOk = !c.sideRange &&
-        c.vol >= 3.5e7 &&
-        c.chg.abs() >= 1.35 &&
-        tickMove.abs() <= 1.35 &&
-        rsiOk &&
-        c.ai >= (lossStreak >= 2 ? 78 : 73);
+    c.scalpOk = !c.sideRange && c.vol >= 2e7 && c.ai >= 64;
   }
 
   Future<PriceMap> _fetchCoinGecko() async {
     final ids = coins.map((c) => c.cgId).where((e) => e.isNotEmpty).toSet().join(',');
     if (ids.isEmpty) return {};
-    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 6);
     try {
       final uri = Uri.parse(
           'https://api.coingecko.com/api/v3/simple/price?ids=$ids&vs_currencies=usd&include_24hr_change=true&include_24hr_vol=true');
       final req = await hc.getUrl(uri);
-      final res = await req.close().timeout(const Duration(seconds: 6));
+      final res = await req.close().timeout(const Duration(seconds: 7));
       if (res.statusCode != 200) return {};
       final data = jsonDecode(await res.transform(utf8.decoder).join());
       if (data is! Map) return {};
@@ -335,11 +329,11 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   }
 
   Future<PriceMap> _fetchCoinCap() async {
-    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 6);
     try {
       final uri = Uri.parse('https://api.coincap.io/v2/assets?limit=150');
       final req = await hc.getUrl(uri);
-      final res = await req.close().timeout(const Duration(seconds: 6));
+      final res = await req.close().timeout(const Duration(seconds: 7));
       if (res.statusCode != 200) return {};
       final root = jsonDecode(await res.transform(utf8.decoder).join());
       final arr = root is Map ? root['data'] : null;
@@ -358,7 +352,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         byId[id] = [p, ch, v];
         final pair = '${sym}USDT';
         final exists = coins.any((c) => c.sym == pair || c.ccId == id);
-        if (!exists && v >= 3.5e7 && coins.length + extra.length < 120) {
+        if (!exists && v >= 2.5e7 && coins.length + extra.length < 120) {
           extra.add(Coin(pair, '${it['name'] ?? sym}', p, ch, v, ccId: id, prevPrice: p));
         }
       }
@@ -380,56 +374,75 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     }
   }
 
+  Future<PriceMap> _fetchCryptoCompare() async {
+    final syms = coins.map((c) => c.sym.replaceAll('USDT', '')).toSet().join(',');
+    if (syms.isEmpty) return {};
+    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+    try {
+      final uri = Uri.parse('https://min-api.cryptocompare.com/data/pricemultifull?fsyms=$syms&tsyms=USD');
+      final req = await hc.getUrl(uri);
+      final res = await req.close().timeout(const Duration(seconds: 7));
+      if (res.statusCode != 200) return {};
+      final root = jsonDecode(await res.transform(utf8.decoder).join());
+      final raw = root is Map ? root['RAW'] : null;
+      if (raw is! Map) return {};
+      final PriceMap out = {};
+      for (final c in coins) {
+        final base = c.sym.replaceAll('USDT', '');
+        final usd = raw[base] is Map ? (raw[base] as Map)['USD'] : null;
+        if (usd is Map) {
+          final p = (usd['PRICE'] as num?)?.toDouble() ?? 0;
+          final ch = (usd['CHANGEPCT24HOUR'] as num?)?.toDouble() ?? c.chg;
+          final v = (usd['TOTALVOLUME24HTO'] as num?)?.toDouble() ?? c.vol;
+          if (p > 0) out[c.sym] = [p, ch, v];
+        }
+      }
+      return out;
+    } catch (_) {
+      return {};
+    } finally {
+      hc.close(force: true);
+    }
+  }
+
   Future<void> syncMarket() async {
     if (syncing) return;
     syncing = true;
     try {
-      final results = await Future.wait([_fetchCoinGecko(), _fetchCoinCap()]);
-      final m1 = results[0];
-      final m2 = results[1];
+      final results = await Future.wait([_fetchCoinGecko(), _fetchCoinCap(), _fetchCryptoCompare()]);
+      final maps = results.where((m) => m.isNotEmpty).toList();
       if (!mounted) return;
 
-      int updated = 0;
-      String tag = 'SIM';
-      if (m1.isNotEmpty && m2.isNotEmpty) {
-        tag = 'LIVE-MULTI';
-      } else if (m1.isNotEmpty) {
-        tag = 'LIVE-CG';
-      } else if (m2.isNotEmpty) {
-        tag = 'LIVE-CC';
-      }
-
-      if (m1.isNotEmpty || m2.isNotEmpty) {
+      if (maps.isNotEmpty) {
+        final tag = maps.length > 1
+            ? 'LIVE-MULTI'
+            : (results[0].isNotEmpty ? 'LIVE-CG' : (results[1].isNotEmpty ? 'LIVE-CC' : 'LIVE-CR'));
         setState(() {
           for (final c in coins) {
-            final a = m1[c.sym];
-            final b = m2[c.sym];
-            double? p, ch, v;
-            if (a != null && b != null) {
-              p = (a[0] + b[0]) / 2.0;
-              ch = (a[1] + b[1]) / 2.0;
-              v = max(a[2], b[2]);
-            } else if (a != null) {
-              p = a[0];
-              ch = a[1];
-              v = a[2];
-            } else if (b != null) {
-              p = b[0];
-              ch = b[1];
-              v = b[2];
+            final valsP = <double>[];
+            final valsC = <double>[];
+            double maxV = c.vol;
+            for (final m in maps) {
+              final d = m[c.sym];
+              if (d != null && d[0] > 0) {
+                valsP.add(d[0]);
+                valsC.add(d[1]);
+                maxV = max(maxV, d[2]);
+              }
             }
-            if (p != null && p > 0) {
-              if ((c.price - p).abs() > 1e-12) updated++;
+            if (valsP.isNotEmpty) {
+              final p = valsP.reduce((a, b) => a + b) / valsP.length;
+              final ch = valsC.reduce((a, b) => a + b) / valsC.length;
               c.prevPrice = c.price;
               c.price = p;
-              c.chg = ch ?? c.chg;
-              c.vol = v ?? c.vol;
+              c.chg = ch;
+              c.vol = maxV;
               calc(c);
             }
           }
-          online = updated > 0 || m1.isNotEmpty || m2.isNotEmpty;
-          srcLabel = online ? tag : 'OFFLINE';
-          if (online) lastSync = DateTime.now();
+          online = true;
+          srcLabel = tag;
+          lastSync = DateTime.now();
         });
       } else {
         setState(() {
@@ -443,21 +456,20 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   }
 
   double _nextStageMargin(Pos? existing, Coin c) {
-    if (cap < 0.3) return 0;
+    if (cap < 0.5) return 0;
     if (existing == null) {
-      if (c.ai >= 84 && cap >= 1.5) return min(cap * 0.14, 3.5).clamp(0.5, cap);
-      final base = lossStreak >= 2 ? max(0.5, min(1.0, recPool * 0.25)) : 0.35;
+      if (c.ai >= 84 && cap >= 2.0) return min(cap * 0.16, 4.0).clamp(1.0, cap);
+      final base = (lossStreak >= 2 || recPool > 0) ? 1.5 : 1.0;
       return min(base, cap);
     }
-    if (existing.legs == 1) return min(1.0, cap);
-    final need = max(0.35, (recPool > 0 ? recPool * 0.2 : 0.6));
-    return min(need, cap);
+    if (existing.legs == 1) return min(1.5, cap);
+    return min(max(1.0, recPool * 0.25), cap);
   }
 
   void openManualPos(Coin c, {double? customMargin}) {
     if (c.price <= 0) return;
-    final m = (customMargin ?? _nextStageMargin(null, c)).clamp(0.25, cap);
-    if (cap < m || m < 0.25) return;
+    final m = (customMargin ?? _nextStageMargin(null, c)).clamp(0.5, cap);
+    if (cap < m || m < 0.5) return;
     final initTarget = (lossStreak >= 2 || recPool > 0) ? 250.0 : 200.0;
     setState(() {
       cap = max(0, cap - m);
@@ -486,12 +498,12 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   }
 
   void openAutoPos(Coin c) {
-    if (c.price <= 0 || cap < 0.35) return;
+    if (c.price <= 0 || cap < 1.0) return;
     final idx = pos.indexWhere((p) => p.sym == c.sym && p.side == c.side);
     final existing = idx >= 0 ? pos[idx] : null;
     if (existing != null && existing.legs >= 3) return;
     final addM = _nextStageMargin(existing, c);
-    if (addM < 0.25) return;
+    if (addM < 0.75) return;
 
     setState(() {
       cap = max(0, cap - addM);
@@ -523,7 +535,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         existing.margin = totalM;
         existing.legs += 1;
         existing.sl = -50;
-        existing.target = max(200.0, (existing.target * 0.9) + (recPool > 0 ? 50.0 : 0.0));
+        existing.target = max(200.0, (existing.target * 0.95) + (recPool > 0 ? 50.0 : 0.0));
         notes.insert(
           0,
           '🔁 تعزيز موجة ${c.sym} ${c.side} (مرحلة ${existing.legs}) | متوسط \$${fp(existing.entry)}',
@@ -576,9 +588,10 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         if (c.price <= 0) continue;
         if (!online) {
           c.prevPrice = c.price;
-          final drift = ((c.up - 50) / 50) * 0.0022;
-          final noise = (rng.nextDouble() - 0.49) * 0.0065;
-          c.price = max(1e-8, c.price * (1 + drift + noise));
+          final dir = c.side == 'LONG' ? 1.0 : -1.0;
+          final wave = dir * (0.0012 + rng.nextDouble() * 0.0025);
+          final noise = (rng.nextDouble() - 0.5) * 0.002;
+          c.price = max(1e-8, c.price * (1 + wave + noise));
         }
         calc(c);
       }
@@ -593,13 +606,14 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
           toClose.add(MapEntry(p, 'ستوب (-50%)'));
           continue;
         }
-        if (p.peak >= 75 && (p.peak - r) >= 28 && r > 15) {
+        // جني أرباح عند تصحيح واضح بعد صعود حقيقي (>= 120%) لعدم الإغلاق بمبالغ صغيرة
+        if (p.peak >= 120 && (p.peak - r) >= 35 && r >= 60) {
           toClose.add(MapEntry(p, 'جني ربح عند التصحيح'));
           continue;
         }
-        if (p.peak >= 120 && !p.locked) {
+        if (p.peak >= 150 && !p.locked) {
           p.locked = true;
-          p.lockFloor = 10;
+          p.lockFloor = 45;
         }
         if (p.locked && p.peak >= 200) {
           p.lockFloor = max(p.lockFloor, p.peak - 45);
@@ -622,13 +636,13 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
       }
 
       final now = DateTime.now();
-      final maxAutoOpen = cap < 15 ? 4 : (lossStreak >= 2 ? 6 : 8);
-      final minCapReserve = cap < 10 ? 0.5 : 2.0;
+      final maxAutoOpen = cap < 15 ? 3 : 5;
+      final minCapReserve = cap < 10 ? 1.0 : 4.0;
       if (autoOpen &&
           pos.length < maxAutoOpen &&
           cap > minCapReserve &&
-          (lastAuto == null || now.difference(lastAuto!).inSeconds >= 4)) {
-        final candidates = coins.where((c) => c.scalpOk && c.ai >= 73).toList()
+          (lastAuto == null || now.difference(lastAuto!).inSeconds >= 6)) {
+        final candidates = coins.where((c) => c.scalpOk && c.ai >= 70).toList()
           ..sort((a, b) => b.ai.compareTo(a.ai));
         if (candidates.isNotEmpty) {
           lastAuto = now;
@@ -694,7 +708,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
                   style: ElevatedButton.styleFrom(backgroundColor: Colors.teal[700]),
                   onPressed: () {
                     Navigator.pop(ctx);
-                    openManualPos(c, customMargin: min(cap, max(0.5, m * 2)));
+                    openManualPos(c, customMargin: min(cap, max(1.0, m * 2)));
                   },
                   child: const Text('تعزيز/تكرار +',
                       style: TextStyle(color: Colors.white, fontSize: 12)),
@@ -723,7 +737,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
       syncMarket();
       cycle();
     });
-    t1 = Timer.periodic(const Duration(seconds: 7), (_) {
+    t1 = Timer.periodic(const Duration(seconds: 8), (_) {
       if (on) syncMarket();
     });
     t2 = Timer.periodic(const Duration(seconds: 2), (_) => cycle());
