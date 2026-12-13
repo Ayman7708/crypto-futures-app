@@ -319,7 +319,7 @@ class _ProTradingScreenState extends State<ProTradingScreen> {
       if (bybitRes.statusCode == 200) {
         final body = await bybitRes.transform(utf8.decoder).join();
         final decoded = jsonDecode(body);
-        final list = decoded is Map ? decoded['result']?['list'] : null;
+        final res = decoded is Map ? decoded['result'] : null; final list = res is Map ? res['list'] : null;
         if (list is List && mounted) {
           final map = <String, double>{};
           for (final item in list) {
