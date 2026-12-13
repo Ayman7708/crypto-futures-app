@@ -138,7 +138,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   String tf = '15m', q = '', sortBy = 'ai', srcLabel = 'SIM';
   double cap = 50, lev = 50, adapt = 0.85, recPool = 0;
   int lossStreak = 0, wins = 0, losses = 0;
-  DateTime? lastAuto, lastSync;
+  DateTime? lastAuto, lastSync, lastSrcSwitch;
 
   final coins = <Coin>[
     Coin('BTCUSDT', 'Bitcoin', 88500, 2.5, 1e9, cgId: 'bitcoin', ccId: 'bitcoin'),
@@ -168,7 +168,6 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     'بدء البوت برأس مال 50\$ | ستوب -50% | هدف 200%+ يتضاعف لتعويض الستوب.'
   ];
 
-  // اسم ثابت لا يتغير أبداً عبر جميع التحديثات المستقبلية
   File get _f => File('${Directory.systemTemp.path}/ayman_crypto_state_fixed.json');
 
   List<File> get _legacyFiles => [
@@ -438,6 +437,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         final tag = maps.length > 1
             ? 'LIVE-MULTI'
             : (results[0].isNotEmpty ? 'LIVE-CG' : (results[1].isNotEmpty ? 'LIVE-CC' : 'LIVE-CR'));
+        final switched = srcLabel != tag;
         setState(() {
           for (final c in coins) {
             final valsP = <double>[];
@@ -452,10 +452,15 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
               }
             }
             if (valsP.isNotEmpty) {
-              final p = valsP.reduce((a, b) => a + b) / valsP.length;
+              final rawP = valsP.reduce((a, b) => a + b) / valsP.length;
               final ch = valsC.reduce((a, b) => a + b) / valsC.length;
+              final jumpPct = c.price > 0 ? ((rawP - c.price).abs() / c.price) * 100 : 0.0;
+              // تنعيم القفزات المفاجئة عند تبدل المصدر حتى لا تُغلق الصفقات خطأً
+              final smoothedP = (switched && jumpPct > 1.5 && pos.any((p) => p.sym == c.sym))
+                  ? (c.price * 0.7 + rawP * 0.3)
+                  : rawP;
               c.prevPrice = c.price;
-              c.price = p;
+              c.price = smoothedP;
               c.chg = ch;
               c.vol = maxV;
               calc(c);
@@ -464,11 +469,14 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
           online = true;
           srcLabel = tag;
           lastSync = DateTime.now();
+          if (switched) lastSrcSwitch = DateTime.now();
         });
       } else {
+        final switched = srcLabel != 'OFFLINE';
         setState(() {
           online = false;
           srcLabel = 'OFFLINE';
+          if (switched) lastSrcSwitch = DateTime.now();
         });
       }
     } finally {
@@ -604,6 +612,10 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
 
   void cycle() {
     if (!on || !mounted) return;
+    final now = DateTime.now();
+    // مهلة تهدئة 8 ثوانٍ بعد تبدل المصدر لتجنب الإغلاق الخاطئ بسبب فروق المصادر
+    final inSwitchGrace = lastSrcSwitch != null && now.difference(lastSrcSwitch!).inSeconds < 8;
+
     setState(() {
       for (final c in coins) {
         if (c.price <= 0) continue;
@@ -617,45 +629,46 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         calc(c);
       }
 
-      final toClose = <MapEntry<Pos, String>>[];
-      for (final p in pos) {
-        final c = coins.firstWhere((e) => e.sym == p.sym, orElse: () => coins.first);
-        final r = p.roi(c.price);
-        if (r > p.peak) p.peak = r;
+      if (!inSwitchGrace) {
+        final toClose = <MapEntry<Pos, String>>[];
+        for (final p in pos) {
+          final c = coins.firstWhere((e) => e.sym == p.sym, orElse: () => coins.first);
+          final r = p.roi(c.price);
+          if (r > p.peak) p.peak = r;
 
-        if (r <= p.sl) {
-          toClose.add(MapEntry(p, 'ستوب (-50%)'));
-          continue;
+          if (r <= p.sl) {
+            toClose.add(MapEntry(p, 'ستوب (-50%)'));
+            continue;
+          }
+          if (p.peak >= 120 && (p.peak - r) >= 35 && r >= 60) {
+            toClose.add(MapEntry(p, 'جني ربح عند التصحيح'));
+            continue;
+          }
+          if (p.peak >= 150 && !p.locked) {
+            p.locked = true;
+            p.lockFloor = 45;
+          }
+          if (p.locked && p.peak >= 200) {
+            p.lockFloor = max(p.lockFloor, p.peak - 45);
+          }
+          if (p.locked && r <= p.lockFloor) {
+            toClose.add(MapEntry(p, 'تأمين ربح'));
+            continue;
+          }
+          if (boost && r >= p.target * 0.92) {
+            final mult = recPool > 0 ? 1.5 : 1.3;
+            p.target = (p.target * mult).clamp(200, 1500);
+            p.ext = true;
+          }
+          if (p.ext && p.peak >= 200 && p.peak - r >= 30) {
+            toClose.add(MapEntry(p, 'هدف ممتد +200%'));
+          }
         }
-        if (p.peak >= 120 && (p.peak - r) >= 35 && r >= 60) {
-          toClose.add(MapEntry(p, 'جني ربح عند التصحيح'));
-          continue;
-        }
-        if (p.peak >= 150 && !p.locked) {
-          p.locked = true;
-          p.lockFloor = 45;
-        }
-        if (p.locked && p.peak >= 200) {
-          p.lockFloor = max(p.lockFloor, p.peak - 45);
-        }
-        if (p.locked && r <= p.lockFloor) {
-          toClose.add(MapEntry(p, 'تأمين ربح'));
-          continue;
-        }
-        if (boost && r >= p.target * 0.92) {
-          final mult = recPool > 0 ? 1.5 : 1.3;
-          p.target = (p.target * mult).clamp(200, 1500);
-          p.ext = true;
-        }
-        if (p.ext && p.peak >= 200 && p.peak - r >= 30) {
-          toClose.add(MapEntry(p, 'هدف ممتد +200%'));
+        for (final e in toClose) {
+          closePos(e.key, e.value);
         }
       }
-      for (final e in toClose) {
-        closePos(e.key, e.value);
-      }
 
-      final now = DateTime.now();
       final maxAutoOpen = cap < 15 ? 3 : 5;
       final minCapReserve = cap < 10 ? 1.0 : 4.0;
       if (autoOpen &&
@@ -731,7 +744,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
                     openManualPos(c, customMargin: min(cap, max(1.0, m * 2)));
                   },
                   child: const Text('تعزيز/تكرار +',
-                      style: TextStyle(color: Colors.white, fontSize: 12)),
+                      style: const TextStyle(color: Colors.white, fontSize: 12)),
                 ),
               ),
               const SizedBox(width: 8),
