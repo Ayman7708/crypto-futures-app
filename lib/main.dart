@@ -1029,7 +1029,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
                   onPressed: () => openPos(c),
                   child: Text('${c.side} $tf', style: const TextStyle(fontSize: 10, color: Colors.white)),
                 ),
-                title: Text('${c.name} (${c.sym}) • صعود ${c.up}%', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                title: Text('${c.name} (${c.sym}) • اتجاه ${c.up}%', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                 subtitle: Text('\$${fp(c.price)} | 24h: ${c.chg.toStringAsFixed(1)}% | AI: ${c.ai}% | RSI: ${c.rsi}', style: const TextStyle(fontSize: 10.5)),
               );
             })),
