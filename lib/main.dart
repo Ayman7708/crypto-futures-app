@@ -19,18 +19,21 @@ String fp(double p) => p <= 0
             : p.toStringAsFixed(7);
 
 class Coin {
-  final String sym, name;
+  final String sym, name, cgId, ccId;
   double price, prevPrice, chg, vol, rsi, emaDiff, ai, up;
   String side;
-  bool scalpOk;
+  bool scalpOk, sideRange;
   Coin(this.sym, this.name, this.price, this.chg, this.vol,
-      {this.prevPrice = 0,
+      {this.cgId = '',
+      this.ccId = '',
+      this.prevPrice = 0,
       this.rsi = 50,
       this.emaDiff = 0,
       this.ai = 75,
       this.up = 50,
       this.side = 'LONG',
-      this.scalpOk = false});
+      this.scalpOk = false,
+      this.sideRange = false});
   double get downProb => (100.0 - up).clamp(5.0, 95.0);
   String get dirLabel =>
       side == 'LONG' ? 'صعود ${up.toStringAsFixed(1)}%' : 'هبوط ${downProb.toStringAsFixed(1)}%';
@@ -129,33 +132,33 @@ class BotHome extends StatefulWidget {
 class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   final rng = Random();
   Timer? t1, t2;
-  bool on = true, autoOpen = true, boost = true, online = false;
-  String tf = '15m', q = '', sortBy = 'ai';
+  bool on = true, autoOpen = true, boost = true, online = false, syncing = false;
+  String tf = '15m', q = '', sortBy = 'ai', srcLabel = 'SIM';
   double cap = 50, lev = 50, adapt = 0.85, recPool = 0;
   int lossStreak = 0, wins = 0, losses = 0;
-  DateTime? lastAuto;
+  DateTime? lastAuto, lastSync;
 
   final coins = <Coin>[
-    Coin('BTCUSDT', 'Bitcoin', 88500, 2.5, 1e9),
-    Coin('ETHUSDT', 'Ethereum', 3120, 1.7, 7e8),
-    Coin('SOLUSDT', 'Solana', 145, -2.2, 5e8),
-    Coin('BNBUSDT', 'BNB', 612, 1.8, 4e8),
-    Coin('XRPUSDT', 'XRP', 1.42, -1.9, 4e8),
-    Coin('PEPEUSDT', 'Pepe', 0.000014, 5.6, 4e8),
-    Coin('DOGEUSDT', 'Dogecoin', 0.245, 3.1, 3e8),
-    Coin('SUIUSDT', 'Sui', 3.45, 4.2, 3e8),
-    Coin('UNIUSDT', 'Uniswap', 9.8, 2.2, 2e8),
-    Coin('LDOUSDT', 'Lido DAO', 1.54, -1.8, 1.5e8),
-    Coin('GRTUSDT', 'The Graph', 0.215, 2.4, 1.4e8),
-    Coin('KAIAUSDT', 'Kaia', 0.168, 3.3, 1.5e8),
-    Coin('SOSOUSDT', 'SoSoValue', 0.68, 4.7, 1.2e8),
-    Coin('ZROUSDT', 'LayerZero', 3.92, 2.8, 1.8e8),
-    Coin('AEROUSDT', 'Aerodrome', 1.18, 3.5, 1.3e8),
-    Coin('SENTUSDT', 'Sentient', 0.048, 2.6, 1.1e8),
-    Coin('JASMYUSDT', 'JasmyCoin', 0.0245, -2.1, 1.6e8),
-    Coin('NEARUSDT', 'Near', 5.15, 2.7, 2e8),
-    Coin('APTUSDT', 'Aptos', 9.85, 2.0, 1.9e8),
-    Coin('LINKUSDT', 'Chainlink', 18.9, 2.1, 2.2e8),
+    Coin('BTCUSDT', 'Bitcoin', 88500, 2.5, 1e9, cgId: 'bitcoin', ccId: 'bitcoin'),
+    Coin('ETHUSDT', 'Ethereum', 3120, 1.7, 7e8, cgId: 'ethereum', ccId: 'ethereum'),
+    Coin('SOLUSDT', 'Solana', 145, -2.2, 5e8, cgId: 'solana', ccId: 'solana'),
+    Coin('BNBUSDT', 'BNB', 612, 1.8, 4e8, cgId: 'binancecoin', ccId: 'bnb'),
+    Coin('XRPUSDT', 'XRP', 1.42, -1.9, 4e8, cgId: 'ripple', ccId: 'xrp'),
+    Coin('PEPEUSDT', 'Pepe', 0.000014, 5.6, 4e8, cgId: 'pepe', ccId: 'pepe'),
+    Coin('DOGEUSDT', 'Dogecoin', 0.245, 3.1, 3e8, cgId: 'dogecoin', ccId: 'dogecoin'),
+    Coin('SUIUSDT', 'Sui', 3.45, 4.2, 3e8, cgId: 'sui', ccId: 'sui'),
+    Coin('UNIUSDT', 'Uniswap', 9.8, 2.2, 2e8, cgId: 'uniswap', ccId: 'uniswap'),
+    Coin('LDOUSDT', 'Lido DAO', 1.54, -1.8, 1.5e8, cgId: 'lido-dao', ccId: 'lido-dao'),
+    Coin('GRTUSDT', 'The Graph', 0.215, 2.4, 1.4e8, cgId: 'the-graph', ccId: 'the-graph'),
+    Coin('KAIAUSDT', 'Kaia', 0.168, 3.3, 1.5e8, cgId: 'kaia', ccId: 'kaia'),
+    Coin('SOSOUSDT', 'SoSoValue', 0.68, 4.7, 1.2e8, cgId: 'sosovalue', ccId: 'sosovalue'),
+    Coin('ZROUSDT', 'LayerZero', 3.92, 2.8, 1.8e8, cgId: 'layerzero', ccId: 'layerzero'),
+    Coin('AEROUSDT', 'Aerodrome', 1.18, 3.5, 1.3e8, cgId: 'aerodrome-finance', ccId: 'aerodrome-finance'),
+    Coin('SENTUSDT', 'Sentient', 0.02628, 2.6, 1.1e8, cgId: 'sentient', ccId: 'sentient'),
+    Coin('JASMYUSDT', 'JasmyCoin', 0.0245, -2.1, 1.6e8, cgId: 'jasmycoin', ccId: 'jasmy'),
+    Coin('NEARUSDT', 'Near', 5.15, 2.7, 2e8, cgId: 'near', ccId: 'near-protocol'),
+    Coin('APTUSDT', 'Aptos', 9.85, 2.0, 1.9e8, cgId: 'aptos', ccId: 'aptos'),
+    Coin('LINKUSDT', 'Chainlink', 18.9, 2.1, 2.2e8, cgId: 'chainlink', ccId: 'chainlink'),
   ];
   final pos = <Pos>[];
   final hist = <Hist>[];
@@ -163,7 +166,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     'بدء البوت برأس مال 50\$ | ستوب -50% | هدف 200%+ يتضاعف لتعويض الستوب.'
   ];
 
-  File get _f => File('${Directory.systemTemp.path}/acp_pro_v2.json');
+  File get _f => File('${Directory.systemTemp.path}/acp_pro_v4.json');
 
   String get adaptState => adapt < 0.7 ? 'متحفظ' : (adapt > 1.05 ? 'نشط' : 'متوازن');
   String get healthState => recPool > 0.01
@@ -274,90 +277,216 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     c.rsi = double.parse((50 + c.chg * 2.2 * w + c.emaDiff * 0.35).clamp(18, 82).toStringAsFixed(1));
     c.side = c.up >= 52 ? 'LONG' : (c.up <= 48 ? 'SHORT' : (c.chg >= 0 ? 'LONG' : 'SHORT'));
 
+    c.sideRange = c.chg.abs() < 1.35 && tickMove.abs() < 0.08;
+
     final hiSide = (c.chg * hiW) >= 0 ? 'LONG' : 'SHORT';
     final tfBonus = hiSide == c.side ? 5.0 : -4.0;
     final spikePenalty = tickMove.abs() > 1.35 ? -8.0 : 0.0;
+    final rangePenalty = c.sideRange ? -10.0 : 0.0;
     final learnAdj = (symWins * 1.5 - symLosses * 2.5 - (lossStreak >= 2 ? 3.0 : 0.0)).clamp(-12.0, 8.0);
     final liqBonus = min(14.0, c.vol / 1e8);
 
     c.ai = double.parse(
-      (56 + (c.up - 50).abs() * 1.35 + liqBonus + tfBonus + spikePenalty + learnAdj)
+      (56 + (c.up - 50).abs() * 1.35 + liqBonus + tfBonus + spikePenalty + rangePenalty + learnAdj)
           .clamp(45, 97)
           .toStringAsFixed(1),
     );
 
     final rsiOk = c.side == 'LONG' ? (c.rsi >= 48 && c.rsi <= 76) : (c.rsi <= 52 && c.rsi >= 24);
-    c.scalpOk = c.vol >= 2.5e7 &&
-        c.chg.abs() >= 0.45 &&
+    c.scalpOk = !c.sideRange &&
+        c.vol >= 3.5e7 &&
+        c.chg.abs() >= 1.35 &&
         tickMove.abs() <= 1.35 &&
         rsiOk &&
-        c.ai >= (lossStreak >= 2 ? 76 : 70);
+        c.ai >= (lossStreak >= 2 ? 78 : 73);
+  }
+
+  Future>> _fetchCoinGecko() async {
+    final ids = coins.map((c) => c.cgId).where((e) => e.isNotEmpty).toSet().join(',');
+    if (ids.isEmpty) return {};
+    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    try {
+      final uri = Uri.parse(
+          'https://api.coingecko.com/api/v3/simple/price?ids=$ids&vs_currencies=usd&include_24hr_change=true&include_24hr_vol=true');
+      final req = await hc.getUrl(uri);
+      final res = await req.close().timeout(const Duration(seconds: 6));
+      if (res.statusCode != 200) return {};
+      final data = jsonDecode(await res.transform(utf8.decoder).join());
+      if (data is! Map) return {};
+      final out = <String, List<double>>{};
+      for (final c in coins) {
+        final item = data[c.cgId];
+        if (item is Map) {
+          final p = (item['usd'] as num?)?.toDouble() ?? 0;
+          final ch = (item['usd_24h_change'] as num?)?.toDouble() ?? c.chg;
+          final v = (item['usd_24h_vol'] as num?)?.toDouble() ?? c.vol;
+          if (p > 0) out[c.sym] = [p, ch, v];
+        }
+      }
+      return out;
+    } catch (_) {
+      return {};
+    } finally {
+      hc.close(force: true);
+    }
+  }
+
+  Future>> _fetchCoinCap() async {
+    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    try {
+      final uri = Uri.parse('https://api.coincap.io/v2/assets?limit=150');
+      final req = await hc.getUrl(uri);
+      final res = await req.close().timeout(const Duration(seconds: 6));
+      if (res.statusCode != 200) return {};
+      final root = jsonDecode(await res.transform(utf8.decoder).join());
+      final arr = root is Map ? root['data'] : null;
+      if (arr is! List) return {};
+
+      final byId = <String, List<double>>{};
+      final extra = <Coin>[];
+      for (final it in arr) {
+        if (it is! Map) continue;
+        final id = '${it['id'] ?? ''}';
+        final sym = '${it['symbol'] ?? ''}'.toUpperCase();
+        final p = double.tryParse('${it['priceUsd'] ?? ''}') ?? 0;
+        final ch = double.tryParse('${it['changePercent24Hr'] ?? ''}') ?? 0;
+        final v = double.tryParse('${it['volumeUsd24Hr'] ?? ''}') ?? 0;
+        if (p <= 0 || sym.isEmpty) continue;
+        byId[id] = [p, ch, v];
+        final pair = '${sym}USDT';
+        final exists = coins.any((c) => c.sym == pair || c.ccId == id);
+        if (!exists && v >= 3.5e7 && coins.length + extra.length < 120) {
+          extra.add(Coin(pair, '${it['name'] ?? sym}', p, ch, v, ccId: id, prevPrice: p));
+        }
+      }
+
+      final out = <String, List<double>>{};
+      for (final c in coins) {
+        if (c.ccId.isNotEmpty && byId[c.ccId] != null) {
+          out[c.sym] = byId[c.ccId]!;
+        }
+      }
+      if (extra.isNotEmpty && mounted) {
+        setState(() => coins.addAll(extra));
+      }
+      return out;
+    } catch (_) {
+      return {};
+    } finally {
+      hc.close(force: true);
+    }
   }
 
   Future<void> syncMarket() async {
-    final hc = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+    if (syncing) return;
+    syncing = true;
     try {
-      final req = await hc.getUrl(Uri.parse('https://fapi.binance.com/fapi/v1/ticker/24hr'));
-      final res = await req.close();
-      if (res.statusCode == 200 && mounted) {
-        final arr = jsonDecode(await res.transform(utf8.decoder).join());
-        if (arr is List) {
-          final map = {for (final c in coins) c.sym: c};
-          final extra = <Coin>[];
-          for (final it in arr) {
-            if (it is! Map) continue;
-            final s = '${it['s'] ?? ''}';
-            if (!s.endsWith('USDT')) continue;
-            final p = double.tryParse('${it['c'] ?? ''}') ?? 0;
-            final ch = double.tryParse('${it['P'] ?? ''}') ?? 0;
-            final v = double.tryParse('${it['q'] ?? ''}') ?? 0;
-            if (p <= 0) continue;
-            if (map[s] != null) {
-              map[s]!
-                ..prevPrice = map[s]!.price
-                ..price = p
-                ..chg = ch
-                ..vol = v;
-              calc(map[s]!);
-            } else if (v >= 1.5e7 && coins.length + extra.length < 180) {
-              final nc = Coin(s, s.replaceAll('USDT', ''), p, ch, v, prevPrice: p);
-              calc(nc);
-              extra.add(nc);
+      final results = await Future.wait([_fetchCoinGecko(), _fetchCoinCap()]);
+      final m1 = results[0];
+      final m2 = results[1];
+      if (!mounted) return;
+
+      int updated = 0;
+      String tag = 'SIM';
+      if (m1.isNotEmpty && m2.isNotEmpty) {
+        tag = 'LIVE-MULTI';
+      } else if (m1.isNotEmpty) {
+        tag = 'LIVE-CG';
+      } else if (m2.isNotEmpty) {
+        tag = 'LIVE-CC';
+      }
+
+      if (m1.isNotEmpty || m2.isNotEmpty) {
+        setState(() {
+          for (final c in coins) {
+            final a = m1[c.sym];
+            final b = m2[c.sym];
+            double? p, ch, v;
+            if (a != null && b != null) {
+              p = (a[0] + b[0]) / 2.0;
+              ch = (a[1] + b[1]) / 2.0;
+              v = max(a[2], b[2]);
+            } else if (a != null) {
+              p = a[0];
+              ch = a[1];
+              v = a[2];
+            } else if (b != null) {
+              p = b[0];
+              ch = b[1];
+              v = b[2];
+            }
+            if (p != null && p > 0) {
+              if ((c.price - p).abs() > 1e-12) updated++;
+              c.prevPrice = c.price;
+              c.price = p;
+              c.chg = ch ?? c.chg;
+              c.vol = v ?? c.vol;
+              calc(c);
             }
           }
-          setState(() {
-            online = true;
-            coins.addAll(extra);
-          });
-        }
+          online = updated > 0 || m1.isNotEmpty || m2.isNotEmpty;
+          srcLabel = online ? tag : 'OFFLINE';
+          if (online) lastSync = DateTime.now();
+        });
+      } else {
+        setState(() {
+          online = false;
+          srcLabel = 'OFFLINE';
+        });
       }
-    } catch (_) {
-      if (mounted) setState(() => online = false);
     } finally {
-      hc.close(force: true);
+      syncing = false;
     }
   }
 
   double _nextStageMargin(Pos? existing, Coin c) {
     if (cap < 0.3) return 0;
     if (existing == null) {
-      if (c.ai >= 84 && cap >= 1.5) return min(cap * 0.12, 3.0).clamp(0.5, cap);
-      final base = lossStreak >= 2 ? max(0.5, min(1.0, recPool * 0.25)) : 0.3;
+      if (c.ai >= 84 && cap >= 1.5) return min(cap * 0.14, 3.5).clamp(0.5, cap);
+      final base = lossStreak >= 2 ? max(0.5, min(1.0, recPool * 0.25)) : 0.35;
       return min(base, cap);
     }
     if (existing.legs == 1) return min(1.0, cap);
-    final need = max(0.3, (recPool > 0 ? recPool * 0.2 : 0.6));
+    final need = max(0.35, (recPool > 0 ? recPool * 0.2 : 0.6));
     return min(need, cap);
   }
 
-  void openOrScalePos(Coin c, {bool auto = false, bool forceDirect = false}) {
-    if (c.price <= 0 || cap < 0.3) return;
+  void openManualPos(Coin c, {double? customMargin}) {
+    if (c.price <= 0) return;
+    final m = (customMargin ?? _nextStageMargin(null, c)).clamp(0.25, cap);
+    if (cap < m || m < 0.25) return;
+    final initTarget = (lossStreak >= 2 || recPool > 0) ? 250.0 : 200.0;
+    setState(() {
+      cap = max(0, cap - m);
+      pos.insert(
+        0,
+        Pos(
+          '${DateTime.now().microsecondsSinceEpoch}_${rng.nextInt(999)}',
+          c.sym,
+          c.side,
+          tf,
+          c.price,
+          lev,
+          m,
+          legs: 1,
+          sl: -50,
+          target: initTarget,
+          lockFloor: -50,
+        ),
+      );
+      notes.insert(
+        0,
+        '📥 دخول يدوي ${c.sym} ${c.side} @ \$${fp(c.price)} | هامش ${m.toStringAsFixed(2)}\$ | هدف +${initTarget.toInt()}%',
+      );
+    });
+    save();
+  }
+
+  void openAutoPos(Coin c) {
+    if (c.price <= 0 || cap < 0.35) return;
     final idx = pos.indexWhere((p) => p.sym == c.sym && p.side == c.side);
     final existing = idx >= 0 ? pos[idx] : null;
-    if (existing != null && existing.legs >= 3) {
-      if (!auto) openNewPos(c, auto: false);
-      return;
-    }
+    if (existing != null && existing.legs >= 3) return;
     final addM = _nextStageMargin(existing, c);
     if (addM < 0.25) return;
 
@@ -383,7 +512,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         );
         notes.insert(
           0,
-          '${auto ? "⚡ خاطفة" : "📥 دخول"} ${c.sym} ${c.side} @ \$${fp(c.price)} | هامش ${addM.toStringAsFixed(2)}\$ | هدف +${initTarget.toInt()}%',
+          '⚡ موجة ${c.sym} ${c.side} @ \$${fp(c.price)} | هامش ${addM.toStringAsFixed(2)}\$ | هدف +${initTarget.toInt()}%',
         );
       } else {
         final totalM = existing.margin + addM;
@@ -394,39 +523,9 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         existing.target = max(200.0, (existing.target * 0.9) + (recPool > 0 ? 50.0 : 0.0));
         notes.insert(
           0,
-          '🔁 مرحلة ${existing.legs} ${c.sym} ${c.side} | متوسط \$${fp(existing.entry)} | هدف +${existing.target.toInt()}% | ستوب -50%',
+          '🔁 تعزيز موجة ${c.sym} ${c.side} (مرحلة ${existing.legs}) | متوسط \$${fp(existing.entry)}',
         );
       }
-    });
-    save();
-  }
-
-  void openNewPos(Coin c, {bool auto = false}) {
-    final m = _nextStageMargin(null, c);
-    if (m < 0.25 || cap < m) return;
-    final initTarget = (lossStreak >= 2 || recPool > 0) ? 250.0 : 200.0;
-    setState(() {
-      cap = max(0, cap - m);
-      pos.insert(
-        0,
-        Pos(
-          '${DateTime.now().microsecondsSinceEpoch}',
-          c.sym,
-          c.side,
-          tf,
-          c.price,
-          lev,
-          m,
-          legs: 1,
-          sl: -50,
-          target: initTarget,
-          lockFloor: -50,
-        ),
-      );
-      notes.insert(
-        0,
-        '${auto ? "⚡ خاطفة" : "📥 دخول"} ${c.sym} ${c.side} @ \$${fp(c.price)} | هامش ${m.toStringAsFixed(2)}\$',
-      );
     });
     save();
   }
@@ -450,7 +549,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         adapt = (adapt + 0.03).clamp(0.45, 1.45);
         notes.insert(
           0,
-          '✅ ربح ${p.sym} +${pnl.toStringAsFixed(2)}\$ (${r.toStringAsFixed(1)}%) | الرصيد: ${cap.toStringAsFixed(2)}\$',
+          '✅ جني ربح ${p.sym} ($reason) +${pnl.toStringAsFixed(2)}\$ (${r.toStringAsFixed(1)}%) | الرصيد: ${cap.toStringAsFixed(2)}\$',
         );
       } else {
         losses += 1;
@@ -487,17 +586,20 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         final r = p.roi(c.price);
         if (r > p.peak) p.peak = r;
 
+        if (r <= p.sl) {
+          toClose.add(MapEntry(p, 'ستوب (-50%)'));
+          continue;
+        }
+        if (p.peak >= 75 && (p.peak - r) >= 28 && r > 15) {
+          toClose.add(MapEntry(p, 'جني ربح عند التصحيح'));
+          continue;
+        }
         if (p.peak >= 120 && !p.locked) {
           p.locked = true;
           p.lockFloor = 10;
         }
         if (p.locked && p.peak >= 200) {
           p.lockFloor = max(p.lockFloor, p.peak - 45);
-        }
-
-        if (r <= p.sl) {
-          toClose.add(MapEntry(p, 'ستوب (-50%)'));
-          continue;
         }
         if (p.locked && r <= p.lockFloor) {
           toClose.add(MapEntry(p, 'تأمين ربح'));
@@ -517,16 +619,17 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
       }
 
       final now = DateTime.now();
-      final maxOpen = lossStreak >= 2 ? 12 : 18;
+      final maxAutoOpen = cap < 15 ? 4 : (lossStreak >= 2 ? 6 : 8);
+      final minCapReserve = cap < 10 ? 0.5 : 2.0;
       if (autoOpen &&
-          pos.length < maxOpen &&
-          cap >= 0.3 &&
-          (lastAuto == null || now.difference(lastAuto!).inSeconds >= 3)) {
-        final candidates = coins.where((c) => c.scalpOk && c.ai >= 70).toList()
+          pos.length < maxAutoOpen &&
+          cap > minCapReserve &&
+          (lastAuto == null || now.difference(lastAuto!).inSeconds >= 4)) {
+        final candidates = coins.where((c) => c.scalpOk && c.ai >= 73).toList()
           ..sort((a, b) => b.ai.compareTo(a.ai));
         if (candidates.isNotEmpty) {
           lastAuto = now;
-          openOrScalePos(candidates.first, auto: true);
+          openAutoPos(candidates.first);
         }
       }
     });
@@ -538,6 +641,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     final t2 = 140.0;
     final t3 = (lossStreak >= 2 || recPool > 0) ? 250.0 : 200.0;
     final m = _nextStageMargin(null, c);
+    final openSameCount = pos.where((p) => p.sym == c.sym && p.side == c.side).length;
     showModalBottomSheet(
       context: context,
       backgroundColor: const Color(0xFF141923),
@@ -549,17 +653,24 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
           children: [
             Text('${c.name} (${c.sym}) • ${c.side} • فريم $tf',
                 style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
-            const SizedBox(height: 6),
-            Text('دقة الإشارة: ${c.ai}% | ${c.dirLabel} | دخول مقترح: ${m.toStringAsFixed(2)}\$'),
+            const SizedBox(height: 4),
+            Text(
+              'دقة: ${c.ai}% | ${c.dirLabel} | RSI: ${c.rsi} | متاح: ${cap.toStringAsFixed(2)}\$ | مفتوح منها: $openSameCount',
+              style: const TextStyle(fontSize: 11.5),
+            ),
             const SizedBox(height: 8),
             Text('سعر الدخول الحالي: \$${fp(c.price)}'),
-            Text('TP1 (+${t1.toInt()}%): \$${fp(c.price * (1 + (c.side == 'LONG' ? 1 : -1) * (t1 / 100) / max(1, lev)))}',
+            Text(
+                'TP1 (+${t1.toInt()}%): \$${fp(c.price * (1 + (c.side == 'LONG' ? 1 : -1) * (t1 / 100) / max(1, lev)))}',
                 style: const TextStyle(color: Colors.greenAccent)),
-            Text('TP2 (+${t2.toInt()}%): \$${fp(c.price * (1 + (c.side == 'LONG' ? 1 : -1) * (t2 / 100) / max(1, lev)))}',
+            Text(
+                'TP2 (+${t2.toInt()}%): \$${fp(c.price * (1 + (c.side == 'LONG' ? 1 : -1) * (t2 / 100) / max(1, lev)))}',
                 style: const TextStyle(color: Colors.greenAccent)),
-            Text('TP3 / هدف ممتد (+${t3.toInt()}%+): \$${fp(c.price * (1 + (c.side == 'LONG' ? 1 : -1) * (t3 / 100) / max(1, lev)))}',
+            Text(
+                'TP3 / هدف ممتد (+${t3.toInt()}%+): \$${fp(c.price * (1 + (c.side == 'LONG' ? 1 : -1) * (t3 / 100) / max(1, lev)))}',
                 style: const TextStyle(color: Colors.tealAccent)),
-            Text('Stop Loss (-50%): \$${fp(c.price * (1 + (c.side == 'LONG' ? -1 : 1) * 0.5 / max(1, lev)))}',
+            Text(
+                'Stop Loss (-50%): \$${fp(c.price * (1 + (c.side == 'LONG' ? -1 : 1) * 0.5 / max(1, lev)))}',
                 style: const TextStyle(color: Colors.redAccent)),
             const SizedBox(height: 12),
             Row(children: [
@@ -568,17 +679,28 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
                   style: ElevatedButton.styleFrom(backgroundColor: Colors.green[700]),
                   onPressed: () {
                     Navigator.pop(ctx);
-                    openOrScalePos(c, forceDirect: true);
+                    openManualPos(c, customMargin: m);
                   },
-                  child: const Text('دخول مباشر ⚡', style: TextStyle(color: Colors.white)),
+                  child: Text('دخول (${m.toStringAsFixed(2)}\$) ⚡',
+                      style: const TextStyle(color: Colors.white, fontSize: 12)),
                 ),
               ),
-              const SizedBox(width: 10),
+              const SizedBox(width: 8),
               Expanded(
-                child: OutlinedButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  child: const Text('إلغاء'),
+                child: ElevatedButton(
+                  style: ElevatedButton.styleFrom(backgroundColor: Colors.teal[700]),
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    openManualPos(c, customMargin: min(cap, max(0.5, m * 2)));
+                  },
+                  child: const Text('تعزيز/تكرار +',
+                      style: TextStyle(color: Colors.white, fontSize: 12)),
                 ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('إلغاء'),
               ),
             ]),
           ],
@@ -598,7 +720,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
       syncMarket();
       cycle();
     });
-    t1 = Timer.periodic(const Duration(seconds: 6), (_) {
+    t1 = Timer.periodic(const Duration(seconds: 7), (_) {
       if (on) syncMarket();
     });
     t2 = Timer.periodic(const Duration(seconds: 2), (_) => cycle());
@@ -651,7 +773,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
                   color: isLong ? Colors.greenAccent : Colors.redAccent)),
       ]),
       subtitle: Text(
-        '\$${fp(c.price)} | 24h: ${c.chg.toStringAsFixed(1)}% | Vol: ${(c.vol / 1e6).toStringAsFixed(0)}M | AI: ${c.ai}% | RSI: ${c.rsi}',
+        '\$${fp(c.price)} | 24h: ${c.chg.toStringAsFixed(1)}% | Vol: ${(c.vol / 1e6).toStringAsFixed(0)}M | AI: ${c.ai}% | RSI: ${c.rsi}${c.sideRange ? " | عرضي" : ""}',
         style: const TextStyle(fontSize: 10.5),
       ),
     );
@@ -678,10 +800,14 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
       child: Scaffold(
         appBar: AppBar(
           title: Text(
-            'Ayman Crypto Pro | ${cap.toStringAsFixed(2)}\$ | ${online ? "LIVE" : "AI"}',
-            style: const TextStyle(fontSize: 12.5),
+            'Ayman Crypto Pro | ${cap.toStringAsFixed(2)}\$ | $srcLabel',
+            style: const TextStyle(fontSize: 12),
           ),
           actions: [
+            IconButton(
+              icon: const Icon(Icons.refresh, size: 20),
+              onPressed: syncMarket,
+            ),
             IconButton(
               icon: Icon(Icons.smart_toy, color: autoOpen ? Colors.greenAccent : Colors.white38),
               onPressed: () {
@@ -849,11 +975,15 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
                 )),
           ]),
           ListView(padding: const EdgeInsets.all(10), children: [
+            Text(
+                'المصدر: $srcLabel${lastSync != null ? " (${lastSync!.hour.toString().padLeft(2, '0')}:${lastSync!.minute.toString().padLeft(2, '0')}:${lastSync!.second.toString().padLeft(2, '0')})" : ""}',
+                style: const TextStyle(fontSize: 11, color: Colors.tealAccent)),
+            const SizedBox(height: 4),
             Text('$healthState | رابح: $wins | خاسر: $losses | سلسلة خسائر: $lossStreak',
                 style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
             const SizedBox(height: 6),
             SwitchListTile(
-                title: const Text('فتح تلقائي للصفقات الخاطفة'),
+                title: const Text('فتح تلقائي للصفقات الخاطفة (تجنب العرضي)'),
                 value: autoOpen,
                 onChanged: (v) {
                   setState(() => autoOpen = v);
