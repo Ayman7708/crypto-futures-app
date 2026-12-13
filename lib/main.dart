@@ -235,10 +235,10 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         autoOpen = d['autoOpen'] != false;
         boost = d['boost'] != false;
         tf = '${d['tf'] ?? '15m'}';
-        cap = (d['cap'] as num?)?.toDouble() ?? 50;
+        cap = max(0.0, (d['cap'] as num?)?.toDouble() ?? 50);
         lev = (d['lev'] as num?)?.toDouble() ?? 50;
         adapt = (d['adapt'] as num?)?.toDouble() ?? 0.85;
-        recPool = (d['recPool'] as num?)?.toDouble() ?? 0;
+        recPool = max(0.0, (d['recPool'] as num?)?.toDouble() ?? 0);
         lossStreak = (d['lossStreak'] as num?)?.toInt() ?? 0;
         wins = (d['wins'] as num?)?.toInt() ?? 0;
         losses = (d['losses'] as num?)?.toInt() ?? 0;
@@ -501,7 +501,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     if (cap < m || m < 0.5) return;
     final initTarget = (lossStreak >= 2 || recPool > 0) ? 250.0 : 200.0;
     setState(() {
-      cap = max(0, cap - m);
+      cap = max(0.0, cap - m);
       pos.insert(
         0,
         Pos(
@@ -536,7 +536,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     if (addM < 0.75) return;
 
     setState(() {
-      cap = max(0, cap - addM);
+      cap = max(0.0, cap - addM);
       if (existing == null) {
         final initTarget = (lossStreak >= 2 || recPool > 0) ? 250.0 : 200.0;
         pos.insert(
@@ -567,7 +567,6 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         existing.legs += 1;
         existing.sl = -50;
         existing.target = max(200.0, (existing.target * 0.95) + (recPool > 0 ? 50.0 : 0.0));
-        // إعادة ضبط تتبع القمة والتأمين لتتوافق مع متوسط الدخول المحدّث
         final curR = existing.roi(c.price);
         existing.peak = max(0.0, curR);
         existing.locked = false;
@@ -587,17 +586,20 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     final exP = c.price;
     double r = p.roi(exP);
     if (reason.contains('-50%')) r = min(r, p.sl);
+    final isProfitExit = reason.contains('تأمين') || reason.contains('جني') || reason.contains('هدف');
+    if (isProfitExit && r <= 0) return;
+
     final returned = max(0.0, p.margin * (1 + r / 100));
     final pnl = returned - p.margin;
     final isWin = pnl >= 0;
 
     setState(() {
       pos.removeWhere((e) => e.id == p.id);
-      cap += returned;
+      cap = max(0.0, cap + returned);
       if (isWin) {
         wins += 1;
         lossStreak = 0;
-        recPool = max(0, recPool - pnl);
+        recPool = max(0.0, recPool - pnl);
         adapt = (adapt + 0.03).clamp(0.45, 1.45);
         notes.insert(
           0,
@@ -641,7 +643,6 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         for (final p in pos) {
           final c = coins.firstWhere((e) => e.sym == p.sym, orElse: () => coins.first);
           final r = p.roi(c.price);
-          // تجنب تضخيم القمة بسبب قفزة غير منطقية في دورة واحدة
           if (r > p.peak && (r - p.peak) <= 250) {
             p.peak = r;
           } else if (p.peak <= 0 && r > 0) {
@@ -661,7 +662,6 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
             p.lockFloor = max(p.lockFloor, max(40.0, p.peak * 0.55));
           }
 
-          // تأمين الربح والهدف الممتد لا يغلقان أبداً على خسارة أو ربح سلبي
           if (p.locked && r > 0 && r <= p.lockFloor) {
             toClose.add(MapEntry(p, 'تأمين ربح (+${r.toStringAsFixed(0)}%)'));
             continue;
@@ -759,7 +759,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
                     openManualPos(c, customMargin: min(cap, max(1.0, m * 2)));
                   },
                   child: const Text('تعزيز/تكرار +',
-                      style: const TextStyle(color: Colors.white, fontSize: 12)),
+                      style: TextStyle(color: Colors.white, fontSize: 12)),
                 ),
               ),
               const SizedBox(width: 8),
