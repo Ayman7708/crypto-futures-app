@@ -52,7 +52,7 @@ class Pos {
       this.sl = -50,
       this.target = 200,
       this.peak = 0,
-      this.lockFloor = -50,
+      this.lockFloor = 0,
       this.ext = false,
       this.locked = false});
   double roi(double cur) => entry <= 0 || cur <= 0
@@ -92,7 +92,7 @@ class Pos {
         sl: (m['sl'] as num?)?.toDouble() ?? -50,
         target: (m['target'] as num?)?.toDouble() ?? 200,
         peak: (m['peak'] as num?)?.toDouble() ?? 0,
-        lockFloor: (m['lockFloor'] as num?)?.toDouble() ?? -50,
+        lockFloor: max(0.0, (m['lockFloor'] as num?)?.toDouble() ?? 0),
         ext: m['ext'] == true,
         locked: m['locked'] == true,
       );
@@ -399,7 +399,8 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     if (syms.isEmpty) return {};
     final hc = HttpClient()..connectionTimeout = const Duration(seconds: 6);
     try {
-      final uri = Uri.parse('https://min-api.cryptocompare.com/data/pricemultifull?fsyms=$syms&tsyms=USD');
+      final uri =
+          Uri.parse('https://min-api.cryptocompare.com/data/pricemultifull?fsyms=$syms&tsyms=USD');
       final req = await hc.getUrl(uri);
       final res = await req.close().timeout(const Duration(seconds: 7));
       if (res.statusCode != 200) return {};
@@ -455,7 +456,6 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
               final rawP = valsP.reduce((a, b) => a + b) / valsP.length;
               final ch = valsC.reduce((a, b) => a + b) / valsC.length;
               final jumpPct = c.price > 0 ? ((rawP - c.price).abs() / c.price) * 100 : 0.0;
-              // تنعيم القفزات المفاجئة عند تبدل المصدر حتى لا تُغلق الصفقات خطأً
               final smoothedP = (switched && jumpPct > 1.5 && pos.any((p) => p.sym == c.sym))
                   ? (c.price * 0.7 + rawP * 0.3)
                   : rawP;
@@ -515,7 +515,8 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
           legs: 1,
           sl: -50,
           target: initTarget,
-          lockFloor: -50,
+          peak: 0,
+          lockFloor: 0,
         ),
       );
       notes.insert(
@@ -551,7 +552,8 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
             legs: 1,
             sl: -50,
             target: initTarget,
-            lockFloor: -50,
+            peak: 0,
+            lockFloor: 0,
           ),
         );
         notes.insert(
@@ -565,6 +567,12 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         existing.legs += 1;
         existing.sl = -50;
         existing.target = max(200.0, (existing.target * 0.95) + (recPool > 0 ? 50.0 : 0.0));
+        // إعادة ضبط تتبع القمة والتأمين لتتوافق مع متوسط الدخول المحدّث
+        final curR = existing.roi(c.price);
+        existing.peak = max(0.0, curR);
+        existing.locked = false;
+        existing.lockFloor = 0.0;
+        existing.ext = false;
         notes.insert(
           0,
           '🔁 تعزيز موجة ${c.sym} ${c.side} (مرحلة ${existing.legs}) | متوسط \$${fp(existing.entry)}',
@@ -613,7 +621,6 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
   void cycle() {
     if (!on || !mounted) return;
     final now = DateTime.now();
-    // مهلة تهدئة 8 ثوانٍ بعد تبدل المصدر لتجنب الإغلاق الخاطئ بسبب فروق المصادر
     final inSwitchGrace = lastSrcSwitch != null && now.difference(lastSrcSwitch!).inSeconds < 8;
 
     setState(() {
@@ -634,33 +641,41 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         for (final p in pos) {
           final c = coins.firstWhere((e) => e.sym == p.sym, orElse: () => coins.first);
           final r = p.roi(c.price);
-          if (r > p.peak) p.peak = r;
+          // تجنب تضخيم القمة بسبب قفزة غير منطقية في دورة واحدة
+          if (r > p.peak && (r - p.peak) <= 250) {
+            p.peak = r;
+          } else if (p.peak <= 0 && r > 0) {
+            p.peak = r;
+          }
 
           if (r <= p.sl) {
             toClose.add(MapEntry(p, 'ستوب (-50%)'));
             continue;
           }
-          if (p.peak >= 120 && (p.peak - r) >= 35 && r >= 60) {
-            toClose.add(MapEntry(p, 'جني ربح عند التصحيح'));
+
+          if (p.peak >= 200) {
+            p.locked = true;
+            p.lockFloor = max(p.lockFloor, max(80.0, p.peak * 0.65));
+          } else if (p.peak >= 120) {
+            p.locked = true;
+            p.lockFloor = max(p.lockFloor, max(40.0, p.peak * 0.55));
+          }
+
+          // تأمين الربح والهدف الممتد لا يغلقان أبداً على خسارة أو ربح سلبي
+          if (p.locked && r > 0 && r <= p.lockFloor) {
+            toClose.add(MapEntry(p, 'تأمين ربح (+${r.toStringAsFixed(0)}%)'));
             continue;
           }
-          if (p.peak >= 150 && !p.locked) {
-            p.locked = true;
-            p.lockFloor = 45;
-          }
-          if (p.locked && p.peak >= 200) {
-            p.lockFloor = max(p.lockFloor, p.peak - 45);
-          }
-          if (p.locked && r <= p.lockFloor) {
-            toClose.add(MapEntry(p, 'تأمين ربح'));
+          if (p.peak >= 140 && (p.peak - r) >= 45 && r >= 75) {
+            toClose.add(MapEntry(p, 'جني ربح عند التصحيح'));
             continue;
           }
           if (boost && r >= p.target * 0.92) {
             final mult = recPool > 0 ? 1.5 : 1.3;
-            p.target = (p.target * mult).clamp(200, 1500);
+            p.target = (p.target * mult).clamp(200, 2000);
             p.ext = true;
           }
-          if (p.ext && p.peak >= 200 && p.peak - r >= 30) {
+          if (p.ext && p.peak >= 200 && (p.peak - r) >= 35 && r >= 100) {
             toClose.add(MapEntry(p, 'هدف ممتد +200%'));
           }
         }
