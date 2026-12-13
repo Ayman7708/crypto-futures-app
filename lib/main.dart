@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:math';
 import 'package:flutter/material.dart';
 
+typedef PriceMap = Map<String, List<double>>;
+
 void main() => runApp(MaterialApp(
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(scaffoldBackgroundColor: const Color(0xFF0B0E11)),
@@ -166,7 +168,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     'بدء البوت برأس مال 50\$ | ستوب -50% | هدف 200%+ يتضاعف لتعويض الستوب.'
   ];
 
-  File get _f => File('${Directory.systemTemp.path}/acp_pro_v6.json');
+  File get _f => File('${Directory.systemTemp.path}/acp_pro_v7.json');
 
   String get adaptState => adapt < 0.7 ? 'متحفظ' : (adapt > 1.05 ? 'نشط' : 'متوازن');
   String get healthState => recPool > 0.01
@@ -302,7 +304,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         c.ai >= (lossStreak >= 2 ? 78 : 73);
   }
 
-  Future>> _fetchCoinGecko() async {
+  Future<PriceMap> _fetchCoinGecko() async {
     final ids = coins.map((c) => c.cgId).where((e) => e.isNotEmpty).toSet().join(',');
     if (ids.isEmpty) return {};
     final hc = HttpClient()..connectionTimeout = const Duration(seconds: 5);
@@ -314,7 +316,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
       if (res.statusCode != 200) return {};
       final data = jsonDecode(await res.transform(utf8.decoder).join());
       if (data is! Map) return {};
-      final out = <String, List<double>>{};
+      final PriceMap out = {};
       for (final c in coins) {
         final item = data[c.cgId];
         if (item is Map) {
@@ -332,7 +334,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     }
   }
 
-  Future>> _fetchCoinCap() async {
+  Future<PriceMap> _fetchCoinCap() async {
     final hc = HttpClient()..connectionTimeout = const Duration(seconds: 5);
     try {
       final uri = Uri.parse('https://api.coincap.io/v2/assets?limit=150');
@@ -343,7 +345,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
       final arr = root is Map ? root['data'] : null;
       if (arr is! List) return {};
 
-      final byId = <String, List<double>>{};
+      final PriceMap byId = {};
       final extra = <Coin>[];
       for (final it in arr) {
         if (it is! Map) continue;
@@ -361,7 +363,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
         }
       }
 
-      final out = <String, List<double>>{};
+      final PriceMap out = {};
       for (final c in coins) {
         if (c.ccId.isNotEmpty && byId[c.ccId] != null) {
           out[c.sym] = byId[c.ccId]!;
