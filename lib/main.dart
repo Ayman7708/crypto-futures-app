@@ -70,8 +70,8 @@ class Pos {
         'side': side,
         'tf': tf,
         'entry': entry,
-        'lev': lev,
         'margin': margin,
+        'lev': lev,
         'legs': legs,
         'sl': sl,
         'target': target,
@@ -86,7 +86,7 @@ class Pos {
         '${m['side']}',
         '${m['tf']}',
         (m['entry'] as num).toDouble(),
-        (m['lev'] as num).toDouble(),
+        (m['lev'] as num?)?.toDouble() ?? 50,
         (m['margin'] as num).toDouble(),
         legs: (m['legs'] as num?)?.toInt() ?? 1,
         sl: (m['sl'] as num?)?.toDouble() ?? -50,
@@ -168,7 +168,14 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     'بدء البوت برأس مال 50\$ | ستوب -50% | هدف 200%+ يتضاعف لتعويض الستوب.'
   ];
 
-  File get _f => File('${Directory.systemTemp.path}/acp_pro_v8.json');
+  // اسم ثابت لا يتغير أبداً عبر جميع التحديثات المستقبلية
+  File get _f => File('${Directory.systemTemp.path}/ayman_crypto_state_fixed.json');
+
+  List<File> get _legacyFiles => [
+        File('${Directory.systemTemp.path}/acp_pro_v8.json'),
+        File('${Directory.systemTemp.path}/acp_pro_v7.json'),
+        File('${Directory.systemTemp.path}/acp_pro_v6.json'),
+      ];
 
   String get adaptState => adapt < 0.7 ? 'متحفظ' : (adapt > 1.05 ? 'نشط' : 'متوازن');
   String get healthState => recPool > 0.01
@@ -200,8 +207,8 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
           'wins': wins,
           'losses': losses,
           'pos': pos.map((e) => e.j()).toList(),
-          'hist': hist.take(150).map((e) => e.j()).toList(),
-          'notes': notes.take(100).toList(),
+          'hist': hist.take(250).map((e) => e.j()).toList(),
+          'notes': notes.take(150).toList(),
         }),
         flush: true,
       );
@@ -210,8 +217,19 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
 
   Future<void> load() async {
     try {
-      if (!await _f.exists()) return;
-      final d = jsonDecode(await _f.readAsString());
+      File? sourceFile;
+      if (await _f.exists()) {
+        sourceFile = _f;
+      } else {
+        for (final lf in _legacyFiles) {
+          if (await lf.exists()) {
+            sourceFile = lf;
+            break;
+          }
+        }
+      }
+      if (sourceFile == null) return;
+      final d = jsonDecode(await sourceFile.readAsString());
       if (d is! Map || !mounted) return;
       setState(() {
         on = d['on'] != false;
@@ -244,6 +262,9 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
           calc(c);
         }
       });
+      if (sourceFile.path != _f.path) {
+        await save();
+      }
     } catch (_) {}
   }
 
@@ -606,7 +627,6 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
           toClose.add(MapEntry(p, 'ستوب (-50%)'));
           continue;
         }
-        // جني أرباح عند تصحيح واضح بعد صعود حقيقي (>= 120%) لعدم الإغلاق بمبالغ صغيرة
         if (p.peak >= 120 && (p.peak - r) >= 35 && r >= 60) {
           toClose.add(MapEntry(p, 'جني ربح عند التصحيح'));
           continue;
