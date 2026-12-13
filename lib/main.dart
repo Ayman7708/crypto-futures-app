@@ -36,163 +36,6 @@ class Coin {
       this.sideRange = false});
   double get downProb => (100.0 - up).clamp(5.0, 95.0);
   String get dirLabel =>
-      side == 'LONG' ? 'صعود ${up.toStringAsFixed(1)}\%' : 'هبوط ${downProb.toStringAsFixed(1)}%';
-}
-
-class Pos {
-  final String id, sym, side, tf;
-  double entry, margin, sl, target, peak, lockFloor;
-  final double lev;
-  int legs;
-  bool ext, locked;
-  Pos(this.id, this.sym, this.side, this.tf, this.entry, this.lev, this.margin,
-      {this.legs = 1,
-      this.sl = -50,
-      this.target = 200,
-      this.peak = 0,
-      this.lockFloor = -50,
-      this.ext = false,
-      this.locked = false});
-  double roi(double cur) => entry <= 0 || cur <= 0
-      ? 0
-      : (side == 'LONG' ? (cur - entry) / entry : (entry - cur) / entry) * lev * 100;
-  double pnl(double cur) => (roi(cur) / 100) * margin;
-  double priceAtRoi(double r) {
-    final move = (r / 100) / max(1.0, lev);
-    return max(1e-8, side == 'LONG' ? entry * (1 + move) : entry * (1 - move));
-  }
-
-  Map<String, dynamic> j() => {
-        'id': id,
-        'sym': sym,
-        'side': side,
-        'tf': tf,
-        'entry': entry,
-        'lev': lev,
-        'margin': margin,
-        'legs': legs,
-        'sl': sl,
-        'target': target,
-        'peak': peak,
-        'lockFloor': lockFloor,
-        'ext': ext,
-        'locked': locked,
-      };
-  factory Pos.f(Map m) => Pos(
-        '${m['id']}',
-        '${m['sym']}',
-        '${m['side']}',
-        '${m['tf']}',
-        (m['entry'] as num).toDouble(),
-        (m['lev'] as num).toDouble(),
-        (m['margin'] as num).toDouble(),
-        legs: (m['legs'] as num?)?.toInt() ?? 1,
-        sl: (m['sl'] as num?)?.toDouble() ?? -50,
-        target: (m['target'] as num?)?.toDouble() ?? 200,
-        peak: (m['peak'] as num?)?.toDouble() ?? 0,
-        lockFloor: (m['lockFloor'] as num?)?.toDouble() ?? -50,
-        ext: m['ext'] == true,
-        locked: m['locked'] == true,
-      );
-}
-
-class Hist {
-  final String sym, side, reason;
-  final double entry, exit, roi, pnl;
-  final bool win;
-  Hist(this.sym, this.side, this.entry, this.exit, this.roi, this.pnl, this.reason, this.win);
-  Map<String, dynamic> j() => {
-        'sym': sym,
-        'side': side,
-        'entry': entry,
-        'exit': exit,
-        'roi': roi,
-        'pnl': pnl,
-        'reason': reason,
-        'win': win,
-      };
-  factory Hist.f(Map m) => Hist(
-        '${m['sym']}',
-        '${m['side']}',
-        (m['entry'] as num).toDouble(),
-        (m['exit'] as num).toDouble(),
-        (m['roi'] as num).toDouble(),
-        (m['pnl'] as num).toDouble(),
-        '${m['reason']}',
-        m['win'] == true,
-      );
-}
-
-class BotHome extends StatefulWidget {
-  const BotHome({super.key});
-  @override
-  State<BotHome> createState() => _BotHomeState();
-}
-
-class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
-  final rng = Random();
-  Timer? t1, t2;
-  bool on = true, autoOpen = true, boost = true, online = false, syncing = false;
-  String tf = '15m', q = '', sortBy = 'ai', srcLabel = 'SIM';
-  double cap = 50, lev = 50, adapt = 0.85, recPool = 0;
-  int lossStreak = 0, wins = 0, losses = 0;
-  DateTime? lastAuto, lastSync;
-
-  final coins = <Coin>[
-    Coin('BTCUSDT', 'Bitcoin', 88500, 2.5, 1e9, cgId: 'bitcoin', ccId: 'bitcoin'),
-    Coin('ETHUSDT', 'Ethereum', 3120, 1.7, 7e8, cgId: 'ethereum', ccId: 'ethereum'),
-    Coin('SOLUSDT', 'Solana', 145, -2.2, 5e8, cgId: 'solana', ccId: 'solana'),
-    Coin('BNBUSDT', 'BNB', 612, 1.8, 4e8, cgId: 'binancecoin', ccId: 'bnb'),
-    Coin('XRPUSDT', 'XRP', 1.42, -1.9, 4e8, cgId: 'ripple', ccId: 'xrp'),
-    Coin('PEPEUSDT', 'Pepe', 0.000014, 5.6, 4e8, cgId: 'pepe', ccId: 'pepe'),
-    Coin('DOGEUSDT', 'Dogecoin', 0.245, 3.1, 3e8, cgId: 'dogecoin', ccId: 'dogecoin'),
-    Coin('SUIUSDT', 'Sui', 3.45, 4.2, 3e8, cgId: 'sui', ccId: 'sui'),
-    Coin('UNIUSDT', 'Uniswap', 9.8, 2.2, 2e8, cgId: 'uniswap', ccId: 'uniswap'),
-    Coin('LDOUSDT', 'Lido DAO', 1.54, -1.8, 1.5e8, cgId: 'lido-dao', ccId: 'lido-dao'),
-    Coin('GRTUSDT', 'The Graph', 0.215, 2.4, 1.4e8, cgId: 'the-graph', ccId: 'the-graph'),
-    Coin('KAIAUSDT', 'Kaia', 0.168, 3.3, 1.5e8, cgId: 'kaia', ccId: 'kaia'),
-    Coin('SOSOUSDT', 'SoSoValue', 0.68, 4.7, 1.2e8, cgId: 'sosovalue', ccId: 'sosovalue'),
-    Coin('ZROUSDT', 'LayerZero', 3.92, 2.8, 1.8e8, cgId: 'layerzero', ccId
-
-cd ~/crypto-futures-app && cat << 'EOF' > lib/main.dart
-import 'dart:async';
-import 'dart:convert';
-import 'dart:io';
-import 'dart:math';
-import 'package:flutter/material.dart';
-
-void main() => runApp(MaterialApp(
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark().copyWith(scaffoldBackgroundColor: const Color(0xFF0B0E11)),
-      home: const Directionality(textDirection: TextDirection.rtl, child: BotHome()),
-    ));
-
-String fp(double p) => p <= 0
-    ? '0'
-    : p >= 1000
-        ? p.toStringAsFixed(2)
-        : p >= 1
-            ? p.toStringAsFixed(4)
-            : p.toStringAsFixed(7);
-
-class Coin {
-  final String sym, name, cgId, ccId;
-  double price, prevPrice, chg, vol, rsi, emaDiff, ai, up;
-  String side;
-  bool scalpOk, sideRange;
-  Coin(this.sym, this.name, this.price, this.chg, this.vol,
-      {this.cgId = '',
-      this.ccId = '',
-      this.prevPrice = 0,
-      this.rsi = 50,
-      this.emaDiff = 0,
-      this.ai = 75,
-      this.up = 50,
-      this.side = 'LONG',
-      this.scalpOk = false,
-      this.sideRange = false});
-  double get downProb => (100.0 - up).clamp(5.0, 95.0);
-  String get dirLabel =>
       side == 'LONG' ? 'صعود ${up.toStringAsFixed(1)}%' : 'هبوط ${downProb.toStringAsFixed(1)}%';
 }
 
@@ -323,7 +166,7 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     'بدء البوت برأس مال 50\$ | ستوب -50% | هدف 200%+ يتضاعف لتعويض الستوب.'
   ];
 
-  File get _f => File('${Directory.systemTemp.path}/acp_pro_v5.json');
+  File get _f => File('${Directory.systemTemp.path}/acp_pro_v6.json');
 
   String get adaptState => adapt < 0.7 ? 'متحفظ' : (adapt > 1.05 ? 'نشط' : 'متوازن');
   String get healthState => recPool > 0.01
@@ -440,7 +283,8 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
     final tfBonus = hiSide == c.side ? 5.0 : -4.0;
     final spikePenalty = tickMove.abs() > 1.35 ? -8.0 : 0.0;
     final rangePenalty = c.sideRange ? -10.0 : 0.0;
-    final learnAdj = (symWins * 1.5 - symLosses * 2.5 - (lossStreak >= 2 ? 3.0 : 0.0)).clamp(-12.0, 8.0);
+    final learnAdj =
+        (symWins * 1.5 - symLosses * 2.5 - (lossStreak >= 2 ? 3.0 : 0.0)).clamp(-12.0, 8.0);
     final liqBonus = min(14.0, c.vol / 1e8);
 
     c.ai = double.parse(
@@ -945,7 +789,6 @@ class _BotHomeState extends State<BotHome> with WidgetsBindingObserver {
             c.name.toLowerCase().contains(q.toLowerCase()))
         .toList();
 
-    // عرض تنازلي حسب نسبة النجاح دائماً في السكالبينج وافتراضياً في السوق
     final scalpList = filtered.where((c) => c.scalpOk).toList()
       ..sort((a, b) => b.ai.compareTo(a.ai));
 
